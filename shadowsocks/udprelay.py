@@ -678,6 +678,7 @@ class UDPRelay(object):
                 logging.error('UDP server_socket err')
             try:
                 self._handle_server()
+                return True
             except Exception as e:
                 shell.print_exception(e)
                 if self._config['verbose']:
@@ -687,6 +688,7 @@ class UDPRelay(object):
                 logging.error('UDP client_socket err')
             try:
                 self._handle_client(sock)
+                return True
             except Exception as e:
                 shell.print_exception(e)
                 if self._config['verbose']:
