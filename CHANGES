@@ -1,4 +1,12 @@
 3.4.0 maintenance (unreleased)
+- persist management-thread billing checkpoints and replay immutable batches
+- deduplicate JSON/transactional SQL billing after lost commit acknowledgements
+- preserve account identity across port changes and isolate deleted/reused users
+- invalidate stale TCP/UDP work when a shared-listener user is replaced
+- respect DNS cancellation during nested or already-running completion batches
+- build container images from the checkout with foreground argument-safe startup
+- update Debian Python 3 packaging and replace obsolete CI with regression jobs
+- add real-database fault tests and mixed TCP/UDP management-load benchmarks
 - make native resource cleanup idempotent, including initialization failures
 - preserve payload across fragmented and coalesced TCP handshakes
 - account for successful writes and retain pending usage after failed updates

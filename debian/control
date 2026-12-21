@@ -1,19 +1,24 @@
 Source: shadowsocks
 Section: python
-Priority: extra
+Priority: optional
 Maintainer: Shell.Xu <shell909090@gmail.com>
-Build-Depends: debhelper (>= 8), python-all (>= 2.6.6-3~), python-setuptools
-Standards-Version: 3.9.5
-Homepage: https://github.com/clowwindy/shadowsocks
-Vcs-Git: git://github.com/shell909090/shadowsocks.git
-Vcs-Browser: http://github.com/shell909090/shadowsocks
+Build-Depends: debhelper-compat (= 13), dh-sequence-python3, python3-all,
+ python3-setuptools, procps, libssl3t64 | libssl3
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+Homepage: https://github.com/smithwhere/shadowsocksr
+Vcs-Git: https://github.com/smithwhere/shadowsocksr.git
+Vcs-Browser: https://github.com/smithwhere/shadowsocksr
 
 Package: shadowsocks
 Architecture: all
-Pre-Depends: dpkg (>= 1.15.6~)
-Depends: ${misc:Depends}, ${python:Depends}, python-pkg-resources, python-m2crypto
-Description: Fast tunnel proxy that helps you bypass firewalls
- A secure socks5 proxy, designed to protect your Internet traffic.
+Pre-Depends: ${misc:Pre-Depends}
+Depends: ${misc:Depends}, ${python3:Depends}, libssl3t64 | libssl3,
+ lsb-base (>= 3.0-6)
+Recommends: libsodium23
+Description: ShadowsocksR client and server
+ ShadowsocksR provides a local SOCKS5 proxy and a corresponding server.
  .
- This package contain local and server part of shadowsocks, a fast,
- powerful tunnel proxy to bypass firewalls.
+ The historical Debian package name and the sslocal and ssserver command
+ names are retained for compatibility. This package is built from the
+ smithwhere/shadowsocksr source repository using Python 3.

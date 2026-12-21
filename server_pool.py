@@ -347,8 +347,14 @@ class ServerPool(object):
 					users.add(user)
 
 	def exclude_retiring_user(self, user):
-		"""Freeze old source contributions before a deleted account ID is reused."""
+		"""End the old identity on live shared and retiring sources before reuse."""
 		self._ensure_transfer_state()
+		uid = struct.pack('<I', user)
+		for pool in (self.tcp_servers_pool, self.udp_servers_pool,
+			self.tcp_ipv6_servers_pool, self.udp_ipv6_servers_pool):
+			for relay in list(pool.values()):
+				if self._relay_is_shared(relay) and hasattr(relay, 'del_user'):
+					relay.del_user(uid)
 		sources = set(self._retiring_user_sources.get(user, ()))
 		sources.update(self._retiring_shared_sources)
 		for port, relay in sources:

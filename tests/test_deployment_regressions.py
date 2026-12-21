@@ -2,6 +2,7 @@
 
 import contextlib
 import errno
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -294,6 +295,87 @@ class StartupTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
                 probe.bind(('127.0.0.1', port))
+
+
+class ContainerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location('ssr_container', ROOT / 'docker-entrypoint.py')
+        cls.entrypoint = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.entrypoint)
+
+    def test_environment_reaches_argv_without_splitting_or_shell_expansion(self):
+        environment = dict(SERVER_ADDR='127.0.0.2', SERVER_PORT='12345',
+                           PASSWORD='space \\ quote" $() ;\nvalue', METHOD='aes-256-cfb',
+                           PROTOCOL='origin', PROTOCOLPARAM='32:space value',
+                           OBFS='plain', OBFSPARAM='example.test#X-Test: value', TIMEOUT='456')
+        arguments = self.entrypoint.server_arguments([], environment, '/missing/config')
+        options = dict(zip(arguments[::2], arguments[1::2]))
+        self.assertEqual(options, {'-s': environment['SERVER_ADDR'], '-p': '12345',
+                                   '-k': environment['PASSWORD'], '-m': 'aes-256-cfb',
+                                   '-O': 'origin', '-G': '32:space value', '-o': 'plain',
+                                   '-g': environment['OBFSPARAM'], '-t': '456'})
+
+    def test_cli_overrides_environment_and_config_mode_has_no_hidden_defaults(self):
+        args = self.entrypoint.server_arguments(['-p', '23456', '-k', 'cli password'],
+                                                {'SERVER_PORT': '1', 'PASSWORD': 'env password'},
+                                                '/missing/config')
+        self.assertEqual(args.count('-p'), 1)
+        self.assertEqual(args[args.index('-p') + 1], '23456')
+        self.assertEqual(args[args.index('-k') + 1], 'cli password')
+        args = self.entrypoint.server_arguments(['-c', '/mount/custom.json'], {}, '/missing/config')
+        self.assertEqual(args, ['-c', '/mount/custom.json'])
+        args = self.entrypoint.server_arguments(['-c', '/cli.json'],
+                                                {'SSR_CONFIG': '/env.json', 'TIMEOUT': '451'},
+                                                '/missing/config')
+        self.assertEqual(args, ['-t', '451', '-c', '/cli.json'])
+
+    def test_mounted_config_is_auto_selected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            path.write_text('{}')
+            self.assertEqual(self.entrypoint.server_arguments([], {}, str(path)), ['-c', str(path)])
+
+    def test_environment_mode_requires_password_but_help_does_not(self):
+        with self.assertRaises(ValueError):
+            self.entrypoint.server_arguments([], {}, '/missing/config')
+        self.assertEqual(self.entrypoint.server_arguments(['--version'], {}, '/missing/config'),
+                         ['--version'])
+
+    def test_dns_environment_uses_existing_resolver_format(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.entrypoint.configure_dns({'DNS_ADDR': '192.0.2.53', 'DNS_ADDR_2': '198.51.100.53'},
+                                           directory)
+            path = Path(directory) / 'dns.conf'
+            self.assertEqual(path.read_text(), '192.0.2.53\n198.51.100.53\n')
+            old_directory = os.getcwd()
+            try:
+                os.chdir(directory)
+                resolver = server.asyncdns.DNSResolver()
+                self.assertEqual(resolver._servers, [('192.0.2.53', 53), ('198.51.100.53', 53)])
+                resolver.close()
+            finally:
+                os.chdir(old_directory)
+
+    def test_default_dns_and_invalid_overrides_do_not_modify_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'dns.conf'
+            path.write_text('192.0.2.1\n')
+            self.entrypoint.configure_dns({}, directory)
+            self.assertEqual(path.read_text(), '192.0.2.1\n')
+            for value in ('::1', 'resolver.example', '192.0.2.1\n8.8.8.8'):
+                with self.assertRaises(ValueError):
+                    self.entrypoint.configure_dns({'DNS_ADDR': value}, directory)
+            self.assertEqual(path.read_text(), '192.0.2.1\n')
+
+    def test_entrypoint_execs_the_current_source(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(sys, 'argv', ['docker-entrypoint.py', '--version']), \
+                mock.patch.object(self.entrypoint.os, 'execv') as execute, \
+                mock.patch.dict(os.environ, {}, clear=True):
+            self.entrypoint.main()
+        execute.assert_called_once_with(sys.executable,
+                                        [sys.executable, str(ROOT / 'shadowsocks/server.py'), '--version'])
 
 
 @unittest.skipUnless(os.name == 'posix' and shutil.which('bash'), 'Bash deployment helpers')

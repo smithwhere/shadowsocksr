@@ -145,6 +145,7 @@ class TCPRelayHandler(object):
         self._client_address = local_sock.getpeername()[:2]
         self._accept_address = local_sock.getsockname()[:2]
         self._user = None
+        self._user_generation = (0, 0, False, 0)
         self._user_id = server._listen_port
         self._update_tcp_mss(local_sock)
 
@@ -274,11 +275,13 @@ class TCPRelayHandler(object):
             logging.error('create encryptor fail at port %d', self._server._listen_port)
 
     def _update_user(self, user):
+        if self._user is None:
+            self._user_generation = self._server._user_generations.get(user, (0, 0, False, 0))
         self._user = user
         self._user_id = struct.unpack('<I', user)[0]
         if self._user in self._server.server_users_cfg:
             cfg = self._server.server_users_cfg[self._user]
-            speed = cfg.get('speed_limit_per_con', 0)
+            speed = cfg.get('speed_limit_per_con', self._config.get('speed_limit_per_con', 0))
             self.speed_tester_u.update_limit(speed)
             self.speed_tester_d.update_limit(speed)
 
@@ -324,6 +327,9 @@ class TCPRelayHandler(object):
         # if only some of the data are written, put remaining in the buffer
         # and update the stream to wait for writing
         if not sock:
+            return False
+        if self._user is not None and not self._user_generation[2]:
+            self.destroy()
             return False
         uncomplete = False
         if self._remote_udp and sock == self._remote_sock:
@@ -388,7 +394,10 @@ class TCPRelayHandler(object):
                     s = sock.send(data)
                     if s:
                         if self._encrypt_correct and sock == self._remote_sock:
-                            self._server.add_transfer_u(self._user, s)
+                            if self._user is None:
+                                self._server.add_transfer_u(None, s)
+                            else:
+                                self._server.add_transfer_u(self._user, s, self._user_generation)
                         self._update_activity(s)
                     if s < l:
                         data = data[s:]
@@ -432,9 +441,15 @@ class TCPRelayHandler(object):
     def _handle_server_dns_resolved(self, error, remote_addr, server_addr, data):
         if error or self._stage == STAGE_DESTROYED:
             return
+        if self._user is not None and not self._user_generation[2]:
+            self.destroy()
+            return
         try:
             addrs = socket.getaddrinfo(server_addr, remote_addr[1], 0, socket.SOCK_DGRAM, socket.SOL_UDP)
             if not addrs: # drop
+                return
+            if self._user is not None and not self._user_generation[2]:
+                self.destroy()
                 return
             af, socktype, proto, canonname, sa = addrs[0]
             if af == socket.AF_INET6:
@@ -777,6 +792,9 @@ class TCPRelayHandler(object):
     def _handle_dns_resolved(self, result, error):
         if self._stage == STAGE_DESTROYED:
             return
+        if self._user is not None and not self._user_generation[2]:
+            self.destroy()
+            return
         if error:
             self._log_error(error)
             self.destroy()
@@ -804,6 +822,9 @@ class TCPRelayHandler(object):
                         # else do connect
                         remote_sock = self._create_remote_socket(remote_addr,
                                                                  remote_port)
+                        if self._user is not None and not self._user_generation[2]:
+                            self.destroy()
+                            return
                         if self._remote_udp:
                             self._loop.add(remote_sock,
                                            eventloop.POLL_IN,
@@ -867,6 +888,7 @@ class TCPRelayHandler(object):
         if not self._local_sock:
             return
         is_local = self._is_local
+        revision = self._server._user_revision if not is_local and self._user is None else None
         if is_local:
             recv_buffer_size = self._get_read_size(self._local_sock, self._recv_buffer_size, True)
         else:
@@ -918,7 +940,14 @@ class TCPRelayHandler(object):
                     else:
                         data = obfs_decode[0]
                     try:
+                        # Initial authentication must bind a generation that
+                        # existed when this read began. Unrelated UID edits
+                        # do not invalidate this user's generation.
                         data, sendback = self._protocol.server_post_decrypt(data)
+                        if self._user is not None and (not self._user_generation[2] or
+                                (revision is not None and self._user_generation[3] > revision)):
+                            self.destroy()
+                            return
                         if sendback:
                             backdata = self._protocol.server_pre_encrypt(b'')
                             backdata = self._encryptor.encrypt(backdata)
@@ -1036,7 +1065,10 @@ class TCPRelayHandler(object):
                     data = self._protocol.server_pre_encrypt(data)
                     data = self._encryptor.encrypt(data)
                     data = self._obfs.server_encode(data)
-                    self._server.add_transfer_d(self._user, len(data))
+                    if self._user is None:
+                        self._server.add_transfer_d(None, len(data))
+                    else:
+                        self._server.add_transfer_d(self._user, len(data), self._user_generation)
                 self._update_activity(len(data))
         else:
             return
@@ -1093,7 +1125,7 @@ class TCPRelayHandler(object):
         if self._stage == STAGE_DESTROYED:
             logging.debug('ignore handle_event: destroyed')
             return True
-        if self._user is not None and self._user not in self._server.server_users:
+        if self._user is not None and not getattr(self, '_user_generation', (0, 0, False, 0))[2]:
             self.destroy()
             return True
         if fd == self._remote_sock_fd or fd == self._remotev6_sock_fd:
@@ -1228,6 +1260,10 @@ class TCPRelay(object):
         self.server_users_cfg = {}
         self.server_user_transfer_ul = {}
         self.server_user_transfer_dl = {}
+        # Each live identity owns [upload, download, active, creation revision].
+        # Deleted identities retain only frozen totals in the two dictionaries.
+        self._user_generations = {}
+        self._user_revision = 0
         self.mu = False
         self._speed_tester_u = {}
         self._speed_tester_d = {}
@@ -1301,7 +1337,14 @@ class TCPRelay(object):
         return (self.server_transfer_ul, self.server_transfer_dl)
 
     def get_users_ud(self):
-        return (self.server_user_transfer_ul.copy(), self.server_user_transfer_dl.copy())
+        upload = self.server_user_transfer_ul.copy()
+        download = self.server_user_transfer_dl.copy()
+        for uid, generation in list(self._user_generations.items()):
+            if generation[0]:
+                upload[uid] = generation[0]
+            if generation[1]:
+                download[uid] = generation[1]
+        return upload, download
 
     def _update_users(self, protocol_param, acl):
         if protocol_param is None:
@@ -1336,8 +1379,22 @@ class TCPRelay(object):
             self.add_user(uid, users[id])
 
     def add_user(self, uid, cfg): # user: binstr[4], passwd: str
-        passwd = cfg['password']
-        self.server_users[uid] = common.to_bytes(passwd)
+        passwd = common.to_bytes(cfg['password'])
+        if not hasattr(self, '_user_generations'):
+            self._user_generations = {}
+            self._user_revision = 0
+            self.server_user_transfer_ul = {}
+            self.server_user_transfer_dl = {}
+        if uid in self.server_users and self.server_users[uid] != passwd:
+            self.del_user(uid)
+        if uid not in self._user_generations:
+            # Counters live on the captured generation, never on the bare UID.
+            # Historical totals remain continuous across account generations.
+            self._user_revision += 1
+            self._user_generations[uid] = [self.server_user_transfer_ul.get(uid, 0),
+                                           self.server_user_transfer_dl.get(uid, 0),
+                                           True, self._user_revision]
+        self.server_users[uid] = passwd
         self.server_users_cfg[uid] = cfg
         speed = cfg.get("speed_limit_per_user",
                         self._config.get("speed_limit_per_user", 0))
@@ -1352,27 +1409,41 @@ class TCPRelay(object):
             self._speed_tester_d[uid] = SpeedTester(speed)
 
     def del_user(self, uid):
+        generation = self._user_generations.pop(uid, None)
+        if generation is not None:
+            generation[2] = False
+            self._user_revision += 1
+            # A syscall already in progress can only touch the detached record.
+            self.server_user_transfer_ul[uid] = generation[0]
+            self.server_user_transfer_dl[uid] = generation[1]
         if uid in self.server_users:
             del self.server_users[uid]
         if uid in self.server_users_cfg:
             del self.server_users_cfg[uid]
+        user_id = struct.unpack('<I', uid)[0]
+        self._speed_tester_u.pop(user_id, None)
+        self._speed_tester_d.pop(user_id, None)
 
-    def add_transfer_u(self, user, transfer):
+    def add_transfer_u(self, user, transfer, generation=None):
         if user is None:
             self.server_transfer_ul += transfer
         else:
-            if user not in self.server_user_transfer_ul:
-                self.server_user_transfer_ul[user] = 0
-            self.server_user_transfer_ul[user] += transfer + self.server_transfer_ul
+            if generation is None:
+                generation = self._user_generations.get(user)
+            if generation is None or not generation[2]:
+                return
+            generation[0] += transfer + self.server_transfer_ul
             self.server_transfer_ul = 0
 
-    def add_transfer_d(self, user, transfer):
+    def add_transfer_d(self, user, transfer, generation=None):
         if user is None:
             self.server_transfer_dl += transfer
         else:
-            if user not in self.server_user_transfer_dl:
-                self.server_user_transfer_dl[user] = 0
-            self.server_user_transfer_dl[user] += transfer + self.server_transfer_dl
+            if generation is None:
+                generation = self._user_generations.get(user)
+            if generation is None or not generation[2]:
+                return
+            generation[1] += transfer + self.server_transfer_dl
             self.server_transfer_dl = 0
 
     def speed_tester_u(self, uid):

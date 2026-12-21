@@ -1,5 +1,17 @@
 #!/usr/bin/make -f
 # -*- makefile -*-
 
+export PYBUILD_NAME=shadowsocksr
+
 %:
-	dh $@ --with python2 --buildsystem=python_distutils
+	dh $@ --buildsystem=pybuild
+
+# The historical host integration scripts change hosts, traffic control and
+# services. Run only the isolated standard-library regression suite here.
+override_dh_auto_test:
+	set -e; for interpreter in $$(py3versions -r); do \
+		PYTHONPATH=. $$interpreter -m unittest discover -s tests -p '*_regressions.py'; \
+		PYTHONPATH=. $$interpreter tests/test_billing_journal.py; \
+		PYTHONPATH=. $$interpreter tests/test_python_compat.py; \
+		PYTHONPATH=. $$interpreter tests/test_native_lifecycle.py; \
+	done

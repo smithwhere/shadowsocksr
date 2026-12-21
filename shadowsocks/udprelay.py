@@ -161,6 +161,9 @@ class UDPRelay(object):
         self.server_users = {}
         self.server_user_transfer_ul = {}
         self.server_user_transfer_dl = {}
+        # Requests retain [upload, download, active, creation revision].
+        self._user_generations = {}
+        self._user_revision = 0
 
         if common.to_str(config['protocol']) in obfs.mu_protocol():
             self._update_users(None, None)
@@ -234,8 +237,14 @@ class UDPRelay(object):
         return (self.server_transfer_ul, self.server_transfer_dl)
 
     def get_users_ud(self):
-        ret = (self.server_user_transfer_ul.copy(), self.server_user_transfer_dl.copy())
-        return ret
+        upload = self.server_user_transfer_ul.copy()
+        download = self.server_user_transfer_dl.copy()
+        for uid, generation in list(self._user_generations.items()):
+            if generation[0]:
+                upload[uid] = generation[0]
+            if generation[1]:
+                download[uid] = generation[1]
+        return upload, download
 
     def _update_users(self, protocol_param, acl):
         if protocol_param is None:
@@ -269,34 +278,55 @@ class UDPRelay(object):
             self.add_user(uid, users[id])
 
     def add_user(self, uid, cfg): # user: binstr[4], passwd: str
-        passwd = cfg['password']
-        self.server_users[uid] = common.to_bytes(passwd)
+        passwd = common.to_bytes(cfg['password'])
+        if not hasattr(self, '_user_generations'):
+            self._user_generations = {}
+            self._user_revision = 0
+            self.server_user_transfer_ul = {}
+            self.server_user_transfer_dl = {}
+        if uid in self.server_users and self.server_users[uid] != passwd:
+            self.del_user(uid)
+        if uid not in self._user_generations:
+            self._user_revision += 1
+            self._user_generations[uid] = [self.server_user_transfer_ul.get(uid, 0),
+                                           self.server_user_transfer_dl.get(uid, 0),
+                                           True, self._user_revision]
+        self.server_users[uid] = passwd
 
     def del_user(self, uid):
+        generation = self._user_generations.pop(uid, None)
+        if generation is not None:
+            generation[2] = False
+            self._user_revision += 1
+            self.server_user_transfer_ul[uid] = generation[0]
+            self.server_user_transfer_dl[uid] = generation[1]
         if uid in self.server_users:
             del self.server_users[uid]
 
-    def add_transfer_u(self, user, transfer):
+    def add_transfer_u(self, user, transfer, generation=None):
         if user is None:
             self.server_transfer_ul += transfer
         else:
-            if user not in self.server_user_transfer_ul:
-                self.server_user_transfer_ul[user] = 0
-            self.server_user_transfer_ul[user] += transfer + self.server_transfer_ul
+            if generation is None:
+                generation = self._user_generations.get(user)
+            if generation is None or not generation[2]:
+                return
+            generation[0] += transfer + self.server_transfer_ul
             self.server_transfer_ul = 0
 
-    def add_transfer_d(self, user, transfer):
+    def add_transfer_d(self, user, transfer, generation=None):
         if user is None:
             self.server_transfer_dl += transfer
         else:
-            if user not in self.server_user_transfer_dl:
-                self.server_user_transfer_dl[user] = 0
-            self.server_user_transfer_dl[user] += transfer + self.server_transfer_dl
+            if generation is None:
+                generation = self._user_generations.get(user)
+            if generation is None or not generation[2]:
+                return
+            generation[1] += transfer + self.server_transfer_dl
             self.server_transfer_dl = 0
 
     def _close_client_pair(self, client_pair):
-        client, uid = client_pair
-        self._close_client(client)
+        self._close_client(client_pair[0])
 
     def _close_client(self, client):
         if hasattr(client, 'close'):
@@ -340,6 +370,7 @@ class UDPRelay(object):
 
     def _handle_server(self):
         server = self._server_socket
+        revision = self._user_revision
         data, r_addr = server.recvfrom(BUF_SIZE)
         ogn_data = data
         if not data:
@@ -347,6 +378,7 @@ class UDPRelay(object):
         if self._stat_callback:
             self._stat_callback(self._listen_port, len(data))
         uid = None
+        generation = None
         if self._is_local:
             frag = common.ord(data[2])
             if frag != 0:
@@ -363,6 +395,11 @@ class UDPRelay(object):
                 return
             self._protocol.obfs.server_info.recv_iv = ref_iv[0]
             data, uid = self._protocol.server_udp_post_decrypt(data)
+            if uid is not None:
+                generation = self._user_generations.get(uid)
+                if (generation is None or not generation[2] or
+                        generation[3] > revision):
+                    return
 
         #logging.info("UDP data %s" % (binascii.hexlify(data),))
         if not self._is_local:
@@ -387,20 +424,23 @@ class UDPRelay(object):
         else:
             server_addr, server_port = dest_addr, dest_port
 
+        params = (data, r_addr, uid, header_length, generation)
         if (addrtype & 7) == 3:
             af = common.is_ip(server_addr)
             if af == False:
-                handler = common.UDPAsyncDNSHandler((data, r_addr, uid, header_length))
+                handler = common.UDPAsyncDNSHandler(params)
                 handler.resolve(self._dns_resolver, (server_addr, server_port), self._handle_server_dns_resolved)
             else:
-                self._handle_server_dns_resolved("", (server_addr, server_port), server_addr, (data, r_addr, uid, header_length))
+                self._handle_server_dns_resolved("", (server_addr, server_port), server_addr, params)
         else:
-            self._handle_server_dns_resolved("", (server_addr, server_port), server_addr, (data, r_addr, uid, header_length))
+            self._handle_server_dns_resolved("", (server_addr, server_port), server_addr, params)
 
     def _handle_server_dns_resolved(self, error, remote_addr, server_addr, params):
         if error or self._closed:
             return
-        data, r_addr, uid, header_length = params
+        data, r_addr, uid, header_length, generation = params
+        if uid is not None and (generation is None or not generation[2]):
+            return
         user_id = self._listen_port
         try:
             server_port = remote_addr[1]
@@ -408,12 +448,22 @@ class UDPRelay(object):
                                         socket.SOCK_DGRAM, socket.SOL_UDP)
             if not addrs: # drop
                 return
+            if uid is not None and not generation[2]:
+                return
             af, socktype, proto, canonname, sa = addrs[0]
             server_addr = sa[0]
             key = client_key(r_addr, af)
+            client_cache = self._cache
             client_pair = self._cache.get(key, None)
             if client_pair is None:
+                client_cache = self._cache_dns_client
                 client_pair = self._cache_dns_client.get(key, None)
+            if client_pair is not None and (client_pair[1] != uid or client_pair[2] is not generation):
+                # Reusing a client endpoint must not reuse an old account's
+                # upstream socket (including delayed replies on that socket).
+                del client_cache[key]
+                self._close_client_pair(client_pair)
+                client_pair = None
             if client_pair is None:
                 if self._forbidden_iplist:
                     if common.to_str(sa[0]) in self._forbidden_iplist:
@@ -427,6 +477,7 @@ class UDPRelay(object):
                         return
                 client = socket.socket(af, socktype, proto)
                 client_uid = uid
+                client_generation = generation
                 client.setblocking(False)
                 self._socket_bind_addr(client, af)
                 is_dns = False
@@ -436,9 +487,9 @@ class UDPRelay(object):
                     pass
                 if sa[1] == 53 and is_dns: #DNS
                     logging.debug("DNS query %s from %s:%d" % (common.to_str(sa[0]), r_addr[0], r_addr[1]))
-                    self._cache_dns_client[key] = (client, uid)
+                    self._cache_dns_client[key] = (client, uid, generation)
                 else:
-                    self._cache[key] = (client, uid)
+                    self._cache[key] = (client, uid, generation)
                 self._client_fd_to_server_addr[client.fileno()] = (r_addr, af)
 
                 self._sockets.add(client.fileno())
@@ -449,7 +500,7 @@ class UDPRelay(object):
                 if uid is not None:
                     user_id = struct.unpack('<I', client_uid)[0]
             else:
-                client, client_uid = client_pair
+                client, client_uid, client_generation = client_pair
             self._cache.clear(self._udp_cache_size)
             self._cache_dns_client.clear(16)
 
@@ -468,10 +519,13 @@ class UDPRelay(object):
         except Exception as e:
             shell.print_exception(e)
             logging.error("exception from user %d" % (user_id,))
+            return
 
         try:
+            if client_uid is not None and not client_generation[2]:
+                return
             client.sendto(data, (server_addr, server_port))
-            self.add_transfer_u(client_uid, len(data))
+            self.add_transfer_u(client_uid, len(data), client_generation)
             if client_pair is None: # new request
                 addr, port = client.getsockname()[:2]
                 common.connect_log('UDP data to %s(%s):%d from %s:%d by user %d' %
@@ -494,14 +548,28 @@ class UDPRelay(object):
 
         client_addr = self._client_fd_to_server_addr.get(sock.fileno())
         client_uid = None
+        client_generation = None
         if client_addr:
             key = client_key(client_addr[0], client_addr[1])
             client_pair = self._cache.get(key, None)
             client_dns_pair = self._cache_dns_client.get(key, None)
             if client_pair:
-                client, client_uid = client_pair
+                client, client_uid, client_generation = client_pair
             elif client_dns_pair:
-                client, client_uid = client_dns_pair
+                client, client_uid, client_generation = client_dns_pair
+            else:
+                return
+            if client is not sock:
+                return
+            if client_uid is not None and not client_generation[2]:
+                if client_pair:
+                    del self._cache[key]
+                else:
+                    del self._cache_dns_client[key]
+                self._close_client(sock)
+                return
+        else:
+            return
 
         if not self._is_local:
             addrlen = len(r_addr[0])
@@ -534,10 +602,10 @@ class UDPRelay(object):
 
         if client_addr:
             if client_uid:
-                self.add_transfer_d(client_uid, len(response))
+                self.add_transfer_d(client_uid, len(response), client_generation)
             else:
                 self.server_transfer_dl += len(response)
-            self.write_to_server_socket(response, client_addr[0])
+            self.write_to_server_socket(response, client_addr[0], client_generation)
             if client_dns_pair:
                 logging.debug("remove dns client %s:%d" % (client_addr[0][0], client_addr[0][1]))
                 del self._cache_dns_client[key]
@@ -547,7 +615,9 @@ class UDPRelay(object):
             # simply drop that packet
             pass
 
-    def write_to_server_socket(self, data, addr):
+    def write_to_server_socket(self, data, addr, generation=None):
+        if generation is not None and not generation[2]:
+            return False
         uncomplete = False
         retry = 0
         try:

@@ -1,31 +1,20 @@
-FROM alpine:3.6
+# Explicit Python patch and Debian release; update this pin with runtime tests.
+FROM python:3.13.18-slim-trixie
 
-ENV SERVER_ADDR     0.0.0.0
-ENV SERVER_PORT     51348
-ENV PASSWORD        psw
-ENV METHOD          aes-128-ctr
-ENV PROTOCOL        auth_aes128_md5
-ENV PROTOCOLPARAM   32
-ENV OBFS            tls1.2_ticket_auth_compatible
-ENV TIMEOUT         300
-ENV DNS_ADDR        8.8.8.8
-ENV DNS_ADDR_2      8.8.4.4
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
-ARG BRANCH=manyuser
-ARG WORK=~
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libsodium23 \
+    && rm -rf /var/lib/apt/lists/*
 
+WORKDIR /opt/shadowsocksr
+COPY . /opt/shadowsocksr
 
-RUN apk --no-cache add python \
-    libsodium \
-    wget
+# An empty working directory avoids auto-loading the repository's example
+# config. Optional DNS_ADDR settings create dns.conf here, not in /etc.
+RUN mkdir -p /var/lib/shadowsocksr /etc/shadowsocksr
+WORKDIR /var/lib/shadowsocksr
 
-
-RUN mkdir -p $WORK && \
-    wget -qO- --no-check-certificate https://github.com/shadowsocksr/shadowsocksr/archive/$BRANCH.tar.gz | tar -xzf - -C $WORK
-
-
-WORKDIR $WORK/shadowsocksr-$BRANCH/shadowsocks
-
-
-EXPOSE $SERVER_PORT
-CMD python server.py -p $SERVER_PORT -k $PASSWORD -m $METHOD -O $PROTOCOL -o $OBFS -G $PROTOCOLPARAM
+EXPOSE 51348/tcp 51348/udp
+ENTRYPOINT ["python3", "/opt/shadowsocksr/docker-entrypoint.py"]
