@@ -281,6 +281,7 @@ class DNSResolver(object):
         self._hostname_status = {}
         self._hostname_to_cb = {}
         self._cb_to_hostname = {}
+        self._callback_batches = []
         self._cache = lru_cache.LRUCache(timeout=300)
         self._sock = None
         self._servers = None
@@ -375,11 +376,22 @@ class DNSResolver(object):
                     del self._cb_to_hostname[callback]
         if not ip and not error:
             error = Exception('unable to parse hostname %s' % hostname)
-        for callback in callbacks:
-            try:
-                callback((hostname, ip), error)
-            except Exception as e:
-                shell.print_exception(e)
+        # Keep detached waiters cancellable without conflating this completed
+        # query with a new resolve() started by one of its callbacks. Nested
+        # completions each own a batch; cancellation reaches all active ones.
+        pending = set(callbacks)
+        self._callback_batches.append(pending)
+        try:
+            for callback in callbacks:
+                if callback not in pending:
+                    continue
+                pending.remove(callback)
+                try:
+                    callback((hostname, ip), error)
+                except Exception as e:
+                    shell.print_exception(e)
+        finally:
+            self._callback_batches.pop()
 
     def _handle_data(self, data):
         response = parse_response(data)
@@ -452,6 +464,8 @@ class DNSResolver(object):
         self._cache.sweep()
 
     def remove_callback(self, callback):
+        for pending in self._callback_batches:
+            pending.discard(callback)
         hostnames = self._cb_to_hostname.pop(callback, ())
         for hostname in hostnames:
             arr = self._hostname_to_cb.get(hostname, None)
@@ -521,6 +535,8 @@ class DNSResolver(object):
         self._hostname_to_cb.clear()
         self._cb_to_hostname.clear()
         self._hostname_status.clear()
+        for pending in self._callback_batches:
+            pending.clear()
         try:
             if loop:
                 try:

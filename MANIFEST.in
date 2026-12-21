@@ -4,9 +4,18 @@ include README.md CHANGES
 include LICENSE
 include script-utils.sh
 include run.sh logrun.sh stop.sh initcfg.sh initmudbjson.sh
-include apiconfig.py asyncmgr.py configloader.py db_transfer.py importloader.py
+include apiconfig.py asyncmgr.py billing_journal.py configloader.py db_transfer.py importloader.py
 include json_store.py mujson_mgr.py server.py server_pool.py switchrule.py
 include config.json config-bak.json mysql.json
 recursive-include shadowsocks *.sh
 recursive-include tests *_regressions.py test_native_lifecycle.py test_python_compat.py test_command.sh
-include tests/benchmark_relay.py
+include tests/test_billing_journal.py tests/test_billing_sql_integration.py
+include tests/benchmark_relay.py tests/benchmark_stability.py
+include Dockerfile .dockerignore docker-entrypoint.py
+recursive-include docs *.md
+recursive-include sql *.sql
+include debian/changelog debian/control debian/copyright debian/docs debian/rules
+include debian/install debian/init.d debian/config.json debian/shadowsocks.default
+include debian/shadowsocks.manpages debian/sslocal.1 debian/ssserver.1 debian/source/format
+recursive-include .github/workflows *.yml
+global-exclude *.py[cod] __pycache__ *.billing.sqlite3* *.owner.lock

@@ -364,8 +364,10 @@ def udp_transfer(pair, target_port, count=4000, window=16, payload_size=1200):
         sock.close()
 
 
-def benchmark(root, echo, protocol, obfs, mib, udp_count, latency_count=20):
-    pair = RelayPair(root=root, protocol=protocol, obfs=obfs)
+def benchmark(root, echo, protocol, obfs, mib, udp_count, latency_count=20,
+              client_param='', server_param=''):
+    pair = RelayPair(root=root, protocol=protocol, obfs=obfs,
+                     client_param=client_param, server_param=server_param)
     try:
         result = {'root': os.path.abspath(root), 'protocol': protocol, 'obfs': obfs}
         result['tcp_single'] = tcp_transfer(pair, echo.port, mib * 1024 ** 2)
@@ -389,11 +391,15 @@ def main():
     parser.add_argument('--mib', type=int, default=32)
     parser.add_argument('--udp-packets', type=int, default=8000)
     parser.add_argument('--latency-samples', type=int, default=20)
-    parser.add_argument('--case', action='append', choices=['plain', 'auth', 'http', 'tls'])
+    parser.add_argument('--case', action='append', choices=['plain', 'auth', 'shared', 'http', 'tls'])
     parser.add_argument('--output', required=True)
     args = parser.parse_args()
-    cases = {'plain': ('origin', 'plain'), 'auth': ('auth_aes128_sha1', 'plain'),
-             'http': ('origin', 'http_simple'), 'tls': ('origin', 'tls1.2_ticket_auth')}
+    cases = {'plain': ('origin', 'plain', '', ''),
+             'auth': ('auth_aes128_sha1', 'plain', '', ''),
+             'shared': ('auth_aes128_sha1', 'plain', '1234:benchmark-user',
+                        '64#1234:benchmark-user'),
+             'http': ('origin', 'http_simple', '', ''),
+             'tls': ('origin', 'tls1.2_ticket_auth', '', '')}
     output = {'python': sys.version, 'platform': sys.platform, 'method': 'aes-128-cfb',
               'mib_per_stream': args.mib, 'rounds': args.rounds,
               'latency_samples_per_pair': args.latency_samples,
@@ -401,7 +407,7 @@ def main():
     echo = EchoService()
     try:
         for case in args.case or ['plain', 'auth', 'http', 'tls']:
-            protocol, obfs = cases[case]
+            protocol, obfs, client_param, server_param = cases[case]
             for round_index in range(args.rounds):
                 roots = [('fixed', args.fixed)]
                 if args.baseline:
@@ -410,7 +416,8 @@ def main():
                     roots.reverse()
                 for label, root in roots:
                     sample = benchmark(root, echo, protocol, obfs, args.mib,
-                                       args.udp_packets, args.latency_samples)
+                                       args.udp_packets, args.latency_samples,
+                                       client_param, server_param)
                     sample.update(label=label, case=case, round=round_index + 1)
                     output['samples'].append(sample)
                     with open(args.output, 'w') as stream:

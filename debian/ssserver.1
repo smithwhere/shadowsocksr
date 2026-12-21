@@ -1,9 +1,9 @@
 .\"                                      Hey, EMACS: -*- nroff -*-
 .\" (C) Copyright 2014 Shell.Xu <shell909090@gmail.com>,
 .\"
-.TH SHADOWSOCKS 1 "August 23, 2014"
+.TH SSSERVER 1 "December 21, 2026" "ShadowsocksR 3.4.0"
 .SH NAME
-shadowsocks \- Fast tunnel proxy that helps you bypass firewalls
+ssserver \- ShadowsocksR client and server
 .SH SYNOPSIS
 .B ssserver
 .RI [ options ]
@@ -11,7 +11,7 @@ shadowsocks \- Fast tunnel proxy that helps you bypass firewalls
 .B sslocal
 .RI [ options ]
 .SH DESCRIPTION
-shadowsocks is a tunnel proxy helps you bypass firewall. 
+ShadowsocksR provides a local SOCKS5 proxy and a corresponding server.
 .B ssserver
 is the server part, and
 .B sslocal
@@ -51,9 +51,6 @@ Verbose mode.
 .B \-q, \-qq
 Quiet mode, only show warnings/errors.
 .SH SEE ALSO
+Project source and configuration documentation:
 .br
-The programs are documented fully by
-.IR "Shell Xu <shell909090@gmail.com>"
-and 
-.IR "Clowwindy <clowwindy42@gmail.com>",
-available via the Info system.
+https://github.com/smithwhere/shadowsocksr

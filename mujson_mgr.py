@@ -14,6 +14,9 @@ from contextlib import contextmanager
 import json_store
 
 
+_BILLING_METADATA = ('ssr_billing_id', '_ssr_billing_receipts')
+
+
 class MuJsonLoader(object):
 	def __init__(self):
 		self.json = None
@@ -102,6 +105,8 @@ class MuMgr(object):
 		ret = ""
 		key_list = ['user', 'port', 'method', 'passwd', 'protocol', 'protocol_param', 'obfs', 'obfs_param', 'transfer_enable', 'u', 'd']
 		for key in sorted(user):
+			if key in _BILLING_METADATA:
+				continue
 			if key not in key_list:
 				key_list.append(key)
 		for key in key_list:
@@ -148,6 +153,10 @@ class MuMgr(object):
 		'transfer_enable': 9007199254740992}
 		up['passwd'] = self.rand_pass()
 		up.update(user)
+		# Adding an account creates a new generation, even when a caller copied
+		# a row from the old account. The billing reader allocates its token.
+		for key in _BILLING_METADATA:
+			up.pop(key, None)
 
 		with self.data.transaction(self.config_path) as rows:
 			for row in rows:
@@ -163,6 +172,8 @@ class MuMgr(object):
 		print("### add user info %s" % self.userinfo(up))
 
 	def edit(self, user):
+		if any(key in user for key in _BILLING_METADATA):
+			raise ValueError('billing metadata cannot be edited; delete and add to replace an account')
 		updated = None
 		with self.data.transaction(self.config_path) as rows:
 			for row in rows:

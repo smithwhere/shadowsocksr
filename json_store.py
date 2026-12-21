@@ -9,6 +9,7 @@ from __future__ import with_statement
 
 import errno
 import json
+import logging
 import os
 import stat
 import sys
@@ -86,6 +87,41 @@ def _atomic_replace(source, destination):
         os.rename(source, destination)
 
 
+_directory_sync_warning = False
+
+
+def fsync_directory(path):
+    """Persist a rename on supported local filesystems, including its directory.
+
+    Unsupported directory synchronization is explicitly reported. Other I/O
+    failures propagate even if replacement already happened; durable billing's
+    receipt makes that ambiguous outcome safe to retry.
+    """
+    global _directory_sync_warning
+    if os.name == 'nt':
+        if not _directory_sync_warning:
+            logging.warning('directory fsync is unavailable on Windows; '
+                            'power-loss durability is not guaranteed')
+            _directory_sync_warning = True
+        return
+    descriptor = None
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        os.fsync(descriptor)
+    except OSError as error:
+        unsupported = (errno.EINVAL, getattr(errno, 'ENOTSUP', errno.EINVAL),
+                       getattr(errno, 'EOPNOTSUPP', errno.EINVAL))
+        if error.errno not in unsupported:
+            raise
+        if not _directory_sync_warning:
+            logging.warning('directory fsync is unsupported on this filesystem; '
+                            'power-loss durability is not guaranteed')
+            _directory_sync_warning = True
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
 def _write_json(path, output):
     existing = None
     try:
@@ -112,15 +148,20 @@ def _write_json(path, output):
             os.fsync(stream.fileno())
         _atomic_replace(temporary, path)
         temporary = None
+        fsync_directory(os.path.dirname(path))
     finally:
         if descriptor is not None:
             os.close(descriptor)
         if temporary is not None:
-            os.unlink(temporary)
+            try:
+                os.unlink(temporary)
+            except OSError as error:
+                if error.errno != errno.ENOENT:
+                    raise
 
 
 @contextmanager
-def transaction(path, create=False):
+def transaction(path, create=False, sync_if_unchanged=False):
     path = canonical_path(path)
     with _lock(path):
         rows = read_json(path, create=create)
@@ -129,3 +170,8 @@ def transaction(path, create=False):
         output = json.dumps(rows, sort_keys=True, indent=4, separators=(',', ': '))
         if output != before or (create and not os.path.exists(path)):
             _write_json(path, output)
+        elif sync_if_unchanged:
+            # A previous replacement may have succeeded before its directory
+            # sync failed. Confirm its durability on receipt-only retries too,
+            # while retaining the writer lock. Changed files sync in _write_json.
+            fsync_directory(os.path.dirname(path))

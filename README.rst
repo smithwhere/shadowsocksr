@@ -30,6 +30,14 @@ failure stops startup with a nonzero status and releases earlier listeners.
 See ``README.md`` in the repository for source execution, background helpers
 and regression test commands.
 
+The root multi-user service enables durable billing by default. SQL deployments
+must apply the reviewed ``sql/billing-journal.sql`` migration before upgrading;
+JSON deployments need persistent writable storage for the database and journal.
+The daemon does not migrate databases automatically. See
+``docs/billing-durability.md`` for checkpoint/retry guarantees and recovery
+requirements, and ``docs/deployment.md`` for containers and Debian builds.
+The single-user ``ssserver`` command does not use the billing database.
+
 Maintenance validation was performed on Linux with Python 3.12.16 and 3.13.5.
 Other interpreter versions and operating systems have not been verified for
 these changes. Native-library availability is a separate runtime requirement.
