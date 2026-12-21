@@ -93,6 +93,7 @@ WAIT_STATUS_READWRITING = WAIT_STATUS_READING | WAIT_STATUS_WRITING
 NETWORK_MTU = 1500
 TCP_MSS = NETWORK_MTU - 40
 BUF_SIZE = 32 * 1024
+STREAM_READ_SIZE = 2 * BUF_SIZE
 UDP_MAX_BUF_SIZE = 65536
 
 class SpeedTester(object):
@@ -124,6 +125,10 @@ class SpeedTester(object):
         return False
 
 class TCPRelayHandler(object):
+    _bulk_eligible = False
+    _bulk_active = False
+    _quickack = getattr(socket, 'TCP_QUICKACK', None)
+
     def __init__(self, server, fd_to_handlers, loop, local_sock, config,
                  dns_resolver, is_local):
         self._server = server
@@ -155,6 +160,13 @@ class TCPRelayHandler(object):
         self._encrypt_correct = True
         self._obfs = obfs.obfs(config['obfs'])
         self._protocol = obfs.obfs(config['protocol'])
+        # The plugins normalize both byte strings from managed servers and
+        # text names from standalone configurations.
+        protocol, obfs_name = self._protocol.method, self._obfs.method
+        self._bulk_eligible = (
+            (protocol == 'origin' and obfs_name in ('plain', 'http_simple')) or
+            (protocol in ('auth_aes128_sha1', 'auth_aes128_md5')
+             and obfs_name == 'plain'))
         self._overhead = self._obfs.get_overhead(self._is_local) + self._protocol.get_overhead(self._is_local)
         self._recv_buffer_size = BUF_SIZE - self._overhead
 
@@ -882,6 +894,35 @@ class TCPRelayHandler(object):
             buffer_size = int(buffer_size / frame_size) * frame_size
         return buffer_size
 
+    def _recv_stream(self, sock, size, up):
+        # Respect smaller frame-aligned reads, including the ramp after a
+        # rate limit. Leave handshakes and UDP-over-TCP records unchanged.
+        if (not self._bulk_eligible or self._stage != STAGE_STREAM or
+                self._remote_udp or size < self._recv_buffer_size):
+            return sock.recv(size)
+
+        # Keep short connections on the original allocation. One full read
+        # enables larger batches on either side of a sustained connection.
+        if not self._bulk_active:
+            data = sock.recv(size)
+            self._bulk_active = len(data) == size
+            return data
+
+        # Account limits can change while a connection is active.
+        if up:
+            limited = (self.speed_tester_u.max_speed or
+                       self._server.speed_tester_u(self._user_id).max_speed)
+        else:
+            limited = (self.speed_tester_d.max_speed or
+                       self._server.speed_tester_d(self._user_id).max_speed)
+        if not limited:
+            size = STREAM_READ_SIZE
+            # Leave room for framing on the encoded side. recv() is
+            # nonblocking and can still return a partial frame.
+            if self._overhead and self._is_local != up:
+                size += TCP_MSS
+        return sock.recv(size)
+
     def _on_local_read(self):
         # handle all local read events and dispatch them to methods for
         # each stage
@@ -895,7 +936,7 @@ class TCPRelayHandler(object):
             recv_buffer_size = BUF_SIZE
         data = None
         try:
-            data = self._local_sock.recv(recv_buffer_size)
+            data = self._recv_stream(self._local_sock, recv_buffer_size, True)
         except (OSError, IOError) as e:
             if eventloop.errno_from_exception(e) in \
                     (errno.ETIMEDOUT, errno.EAGAIN, errno.EWOULDBLOCK):
@@ -1023,7 +1064,7 @@ class TCPRelayHandler(object):
                     recv_buffer_size = BUF_SIZE
                 else:
                     recv_buffer_size = self._get_read_size(self._remote_sock, self._recv_buffer_size, False)
-                data = self._remote_sock.recv(recv_buffer_size)
+                data = self._recv_stream(self._remote_sock, recv_buffer_size, False)
                 self._recv_pack_id += 1
         except (OSError, IOError) as e:
             if eventloop.errno_from_exception(e) in \
@@ -1032,6 +1073,16 @@ class TCPRelayHandler(object):
         if not data:
             self.destroy()
             return
+
+        # A target using Nagle may be waiting for an ACK before it sends
+        # the tail of a response. Only hint after a partial bulk read.
+        if (self._bulk_active and not self._is_local and not self._remote_udp
+                and self._stage == STAGE_STREAM and len(data) < STREAM_READ_SIZE
+                and self._quickack is not None):
+            try:
+                self._remote_sock.setsockopt(socket.IPPROTO_TCP, self._quickack, 1)
+            except OSError:
+                self._quickack = None
 
         self.speed_tester_d.add(len(data))
         self._server.speed_tester_d(self._user_id).add(len(data))
