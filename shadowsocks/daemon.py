@@ -32,11 +32,11 @@ def daemon_exec(config):
     if 'daemon' in config:
         if os.name != 'posix':
             raise Exception('daemon mode is only supported on Unix')
-        command = config['daemon']
+        command = common.to_str(config['daemon'])
         if not command:
             command = 'start'
-        pid_file = config['pid-file']
-        log_file = config['log-file']
+        pid_file = common.to_str(config['pid-file'])
+        log_file = common.to_str(config['log-file'])
         if command == 'start':
             daemon_start(pid_file, log_file)
         elif command == 'stop':
@@ -48,6 +48,20 @@ def daemon_exec(config):
             daemon_start(pid_file, log_file)
         else:
             raise Exception('unsupported daemon command %s' % command)
+
+
+def prepare_daemon(config):
+    """Stop an old daemon before binding, but defer a new fork until ready."""
+    command = common.to_str(config.get('daemon', ''))
+    if command == 'restart':
+        daemon_stop(common.to_str(config['pid-file']))
+        config = config.copy()
+        config['daemon'] = 'start'
+    elif command not in ('', 'start'):
+        # Stop must not require a free listening port. Invalid commands should
+        # also fail before any listeners are opened.
+        daemon_exec(config)
+    return config
 
 
 def write_pid_file(pid_file, pid):
@@ -179,6 +193,7 @@ def daemon_stop(pid_file):
 def set_user(username):
     if username is None:
         return
+    username = common.to_str(username)
 
     import pwd
     import grp

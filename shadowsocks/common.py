@@ -73,10 +73,25 @@ def inet_ntop(family, ipstr):
     if family == socket.AF_INET:
         return to_bytes(socket.inet_ntoa(ipstr))
     elif family == socket.AF_INET6:
-        import re
-        v6addr = ':'.join(('%02X%02X' % (ord(i), ord(j))).lstrip('0')
-                          for i, j in zip(ipstr[::2], ipstr[1::2]))
-        v6addr = re.sub('::+', '::', v6addr, count=1)
+        groups = struct.unpack('!8H', ipstr)
+        best_start, best_length = -1, 1
+        start = 0
+        while start < len(groups):
+            if groups[start] != 0:
+                start += 1
+                continue
+            end = start + 1
+            while end < len(groups) and groups[end] == 0:
+                end += 1
+            if end - start > best_length:
+                best_start, best_length = start, end - start
+            start = end
+        parts = ['%x' % group for group in groups]
+        if best_start >= 0:
+            v6addr = ':'.join(parts[:best_start]) + '::' + \
+                ':'.join(parts[best_start + best_length:])
+        else:
+            v6addr = ':'.join(parts)
         return to_bytes(v6addr)
 
 

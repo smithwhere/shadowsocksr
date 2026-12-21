@@ -19,6 +19,8 @@ import time
 import sys
 import threading
 import os
+import logging
+import signal
 
 if __name__ == '__main__':
 	import inspect
@@ -34,32 +36,53 @@ class MainThread(threading.Thread):
 		super(MainThread, self).__init__()
 		self.daemon = True
 		self.obj = obj
+		self.error = None
 
 	def run(self):
-		self.obj.thread_db(self.obj)
+		try:
+			self.obj.thread_db(self.obj)
+		except BaseException as e:
+			self.error = e
+			logging.exception('database worker terminated')
 
 	def stop(self):
 		self.obj.thread_db_stop()
 
 def main():
 	shell.check_python()
-	if False:
-		db_transfer.DbTransfer.thread_db()
+	if get_config().API_INTERFACE == 'mudbjson':
+		thread = MainThread(db_transfer.MuJsonTransfer)
+	elif get_config().API_INTERFACE == 'sspanelv2':
+		thread = MainThread(db_transfer.DbTransfer)
 	else:
-		if get_config().API_INTERFACE == 'mudbjson':
-			thread = MainThread(db_transfer.MuJsonTransfer)
-		elif get_config().API_INTERFACE == 'sspanelv2':
-			thread = MainThread(db_transfer.DbTransfer)
-		else:
-			thread = MainThread(db_transfer.Dbv3Transfer)
+		thread = MainThread(db_transfer.Dbv3Transfer)
+	previous_handlers = {}
+	def request_stop(signum, frame):
+		thread.stop()
+	for name in ('SIGTERM', 'SIGQUIT'):
+		if hasattr(signal, name):
+			signum = getattr(signal, name)
+			previous_handlers[signum] = signal.signal(signum, request_stop)
+	main_error = False
+	try:
 		thread.start()
 		try:
 			while thread.is_alive():
-				thread.join(10.0)
+				thread.join(1.0)
 		except (KeyboardInterrupt, IOError, OSError) as e:
-			import traceback
-			traceback.print_exc()
+			main_error = not isinstance(e, KeyboardInterrupt)
 			thread.stop()
+			# Allow the management worker to flush counters and close listeners.
+			while thread.is_alive():
+				try:
+					thread.join(1.0)
+				except KeyboardInterrupt:
+					thread.stop()
+	finally:
+		for signum, handler in previous_handlers.items():
+			signal.signal(signum, handler)
+	if main_error or thread.error is not None:
+		raise SystemExit(1)
 
 if __name__ == '__main__':
 	main()

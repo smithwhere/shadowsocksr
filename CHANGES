@@ -1,3 +1,18 @@
+3.4.0 maintenance (unreleased)
+- make native resource cleanup idempotent, including initialization failures
+- preserve payload across fragmented and coalesced TCP handshakes
+- account for successful writes and retain pending usage after failed updates
+- preserve the last valid configuration on reload and database read failures
+- protect JSON read-modify-write transactions with locking and atomic replacement
+- honor DNS TTLs and clean up cancelled callbacks and closed relay resources
+- fail and roll back partial listener startup
+- initialize manager pollers after forking and validate control commands
+- normalize Python 3 user configuration and preserve explicit unlimited rates
+- preserve JSON escapes and normalize textual process/address controls
+- use PATH/PYTHON in startup helpers and respect descriptor hard limits
+- align package metadata and command versions with ShadowsocksR
+- add isolated functional regression tests and loopback integration coverage
+
 3.4.0 2017-07-27
 - add auth_chain_b
 - add initmudbjson.sh

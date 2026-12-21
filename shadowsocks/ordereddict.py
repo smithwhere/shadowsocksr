@@ -1,7 +1,19 @@
 try:
-    from collections.abc import MutableMapping
+    from collections.abc import MutableMapping, KeysView, ValuesView, ItemsView
 except ImportError:  # Python 2
-    from collections import MutableMapping
+    from collections import MutableMapping, KeysView, ValuesView, ItemsView
+
+try:
+    from _thread import get_ident as _get_ident
+except ImportError:  # Python 2
+    from thread import get_ident as _get_ident
+
+try:
+    from itertools import imap as _imap
+except ImportError:  # Python 3
+    _imap = map
+
+from operator import eq as _eq
 
 ################################################################################
 ### OrderedDict

@@ -1,76 +1,105 @@
-ShadowsocksR
-===========
+# ShadowsocksR
 
-[![Build Status]][Travis CI]
+This repository maintains the ShadowsocksR 3.4.0 Python client and server.
+The source, package metadata and `--version` identify the same project.
+The Python package is named `shadowsocksr`; the existing `sslocal` and
+`ssserver` commands and `shadowsocks` import package are retained.
 
-A fast tunnel proxy that helps you bypass firewalls.
+## Install from this repository
 
-Server
-------
+Use a currently supported Python 3 interpreter and the operating system's
+OpenSSL runtime. Install libsodium if your configured method requires it.
 
-### Install
+```sh
+git clone https://github.com/smithwhere/shadowsocksr.git
+cd shadowsocksr
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install .
+```
 
-Debian / Ubuntu:
+Installing the unrelated historical `shadowsocks` package from PyPI does not
+install this checkout. Optional multi-user database support requires the
+appropriate database driver, such as CyMySQL, in the selected interpreter.
 
-    apt-get install git
-    git clone https://github.com/shadowsocksr/shadowsocksr.git
+## Run the single-user server
 
-CentOS:
+Create a local configuration and replace the example password, address and
+port before starting:
 
-    yum install git
-    git clone https://github.com/shadowsocksr/shadowsocksr.git
+```sh
+bash initcfg.sh
+# Edit user-config.json.
+python3 shadowsocks/server.py -c user-config.json
+```
 
-Windows:
+After package installation, the equivalent command is:
 
-    git clone https://github.com/shadowsocksr/shadowsocksr.git
+```sh
+ssserver -c /path/to/user-config.json
+```
 
-### Usage for single user on linux platform
+For the local client, use `sslocal -c /path/to/client-config.json` or
+`python3 shadowsocks/local.py -c /path/to/client-config.json`.
+Use `--help` for the options supported by each command.
 
-If you clone it into "~/shadowsocksr"  
-move to "~/shadowsocksr", then run:
+Each configured listening address/port must start both TCP and UDP. A failure
+closes the listeners opened during that startup and exits nonzero. The default
+`server_ipv6: "::"` can fall back to the configured IPv4 address when the host
+reports IPv6 as unavailable; address conflicts and other explicitly requested
+IPv6 addresses still fail. A dual-stack IPv6 socket covers IPv4 only when its
+actual socket setting confirms that behavior.
 
-    bash initcfg.sh
+## Run in the background
 
-move to "~/shadowsocksr/shadowsocks", then run:
+From the repository root, `run.sh`, `logrun.sh` and `stop.sh` operate the
+multi-user server. The corresponding scripts in `shadowsocks/` operate the
+single-user server:
 
-    python server.py -p 443 -k password -m aes-128-cfb -O auth_aes128_md5 -o tls1.2_ticket_auth_compatible
+```sh
+PYTHON=python3 bash shadowsocks/logrun.sh
+bash shadowsocks/stop.sh
+```
 
-Check all the options via `-h`.
+`PYTHON` selects one executable, including a virtual-environment path. Without
+it the helpers use PATH, preferring `python3`. Logs are written beside the
+selected script as `ssserver.log`; `run.sh` discards them. Each directory has
+its own `.ssr.pid` file. The helpers check startup failure and refuse to stop
+a PID belonging to another command. Stop any service started by the old
+process-search helpers before switching to these PID-based helpers.
 
-You can also use a configuration file instead (recommend), move to "~/shadowsocksr" and edit the file "user-config.json", then move to "~/shadowsocksr/shadowsocks" again, just run:
+`SSR_NOFILE` selects the requested soft descriptor limit (default 512000).
+The helper caps that request at the existing hard limit and reports a failure
+if it cannot set the soft limit. It never attempts to raise the hard limit.
 
-    python server.py
+## Regression tests
 
-To run in the background:
+The safe suite uses the Python standard library, temporary files, process
+substitutes and loopback connections:
 
-    ./logrun.sh
+```sh
+python3 -m unittest discover -s tests -p '*_regressions.py' -v
+python3 tests/test_python_compat.py
+python3 tests/test_native_lifecycle.py
+PYTHON=python3 bash tests/test_command.sh
+```
 
-To stop:
+Maintenance validation was performed on Linux with Python 3.12.16 and 3.13.5.
+The tests cover runtime framing, native resource cleanup, configuration and
+accounting, JSON updates, DNS behavior, manager control, startup helpers and
+TCP/UDP loopback round trips. Other interpreter versions and operating systems
+have not been verified for these changes.
 
-    ./stop.sh
+Historical scripts such as `tests/jenkins.sh` and `tests/setup_tc.sh` are not
+part of this suite; they require a separately prepared disposable host.
 
-To monitor the log:
+## Project links
 
-    ./tail.sh
+- [Source](https://github.com/smithwhere/shadowsocksr)
+- [Issues](https://github.com/smithwhere/shadowsocksr/issues)
+- [Historical SSR protocol and configuration documentation](https://github.com/breakwa11/shadowsocks-rss/wiki)
 
-
-Client
-------
-
-* [Windows] / [macOS]
-* [Android] / [iOS]
-* [OpenWRT]
-
-Use GUI clients on your local PC/phones. Check the README of your client
-for more information.
-
-Documentation
--------------
-
-You can find all the documentation in the [Wiki].
-
-License
--------
+## License
 
 Copyright 2015 clowwindy
 
@@ -85,21 +114,3 @@ distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
 WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 License for the specific language governing permissions and limitations
 under the License.
-
-Bugs and Issues
-----------------
-
-* [Issue Tracker]
-
-
-
-[Android]:           https://github.com/shadowsocksr/shadowsocksr-android
-[Build Status]:      https://travis-ci.org/shadowsocksr/shadowsocksr.svg?branch=manyuser
-[Debian sid]:        https://packages.debian.org/unstable/python/shadowsocks
-[iOS]:               https://github.com/shadowsocks/shadowsocks-iOS/wiki/Help
-[Issue Tracker]:     https://github.com/shadowsocksr/shadowsocksr/issues?state=open
-[OpenWRT]:           https://github.com/shadowsocks/openwrt-shadowsocks
-[macOS]:             https://github.com/shadowsocksr/ShadowsocksX-NG
-[Travis CI]:         https://travis-ci.org/shadowsocksr/shadowsocksr
-[Windows]:           https://github.com/shadowsocksr/shadowsocksr-csharp
-[Wiki]:              https://github.com/breakwa11/shadowsocks-rss/wiki

@@ -17,7 +17,7 @@
 from __future__ import absolute_import, division, print_function, \
     with_statement
 
-from ctypes import c_char_p, c_int, c_long, byref,\
+from ctypes import c_char_p, c_int, byref, POINTER,\
     create_string_buffer, c_void_p
 
 from shadowsocks import common
@@ -32,7 +32,7 @@ buf_size = 2048
 
 
 def load_openssl():
-    global loaded, libcrypto, buf
+    global loaded, libcrypto
 
     libcrypto = util.find_library(('crypto', 'eay32'),
                                   'EVP_get_cipherbyname',
@@ -41,19 +41,20 @@ def load_openssl():
         raise Exception('libcrypto(OpenSSL) not found')
 
     libcrypto.EVP_get_cipherbyname.restype = c_void_p
+    libcrypto.EVP_get_cipherbyname.argtypes = (c_char_p,)
     libcrypto.EVP_CIPHER_CTX_new.restype = c_void_p
+    libcrypto.EVP_CIPHER_CTX_new.argtypes = ()
 
+    libcrypto.EVP_CipherInit_ex.restype = c_int
     libcrypto.EVP_CipherInit_ex.argtypes = (c_void_p, c_void_p, c_char_p,
                                             c_char_p, c_char_p, c_int)
 
-    libcrypto.EVP_CipherUpdate.argtypes = (c_void_p, c_void_p, c_void_p,
+    libcrypto.EVP_CipherUpdate.restype = c_int
+    libcrypto.EVP_CipherUpdate.argtypes = (c_void_p, c_void_p, POINTER(c_int),
                                            c_char_p, c_int)
 
-    if hasattr(libcrypto, "EVP_CIPHER_CTX_cleanup"):
-        libcrypto.EVP_CIPHER_CTX_cleanup.argtypes = (c_void_p,)
-    else:
-        libcrypto.EVP_CIPHER_CTX_reset.argtypes = (c_void_p,)
     libcrypto.EVP_CIPHER_CTX_free.argtypes = (c_void_p,)
+    libcrypto.EVP_CIPHER_CTX_free.restype = None
 
     libcrypto.RAND_bytes.restype = c_int
     libcrypto.RAND_bytes.argtypes = (c_void_p, c_int)
@@ -61,12 +62,11 @@ def load_openssl():
     if hasattr(libcrypto, 'OpenSSL_add_all_ciphers'):
         libcrypto.OpenSSL_add_all_ciphers()
 
-    buf = create_string_buffer(buf_size)
     loaded = True
 
 
 def load_cipher(cipher_name):
-    func_name = 'EVP_' + cipher_name.replace('-', '_')
+    func_name = 'EVP_' + common.to_str(cipher_name).replace('-', '_')
     cipher = getattr(libcrypto, func_name, None)
     if cipher:
         cipher.restype = c_void_p
@@ -85,8 +85,12 @@ def rand_bytes(length):
 class OpenSSLCrypto(object):
     def __init__(self, cipher_name, key, iv, op):
         self._ctx = None
+        self._libcrypto = None
         if not loaded:
             load_openssl()
+        self._libcrypto = libcrypto
+        self._buf_size = buf_size
+        self._buf = create_string_buffer(self._buf_size)
         cipher = libcrypto.EVP_get_cipherbyname(common.to_bytes(cipher_name))
         if not cipher:
             cipher = load_cipher(cipher_name)
@@ -101,30 +105,41 @@ class OpenSSLCrypto(object):
                                         key_ptr, iv_ptr, c_int(op))
         if not r:
             self.clean()
-            raise Exception('can not initialize cipher context')
+            raise RuntimeError('can not initialize cipher %s in libcrypto' %
+                               common.to_str(cipher_name))
 
     def update(self, data):
-        global buf_size, buf
-        cipher_out_len = c_long(0)
+        if not self._ctx:
+            raise RuntimeError('cipher context is closed')
+        cipher_out_len = c_int(0)
         l = len(data)
-        if buf_size < l:
-            buf_size = l * 2
-            buf = create_string_buffer(buf_size)
-        libcrypto.EVP_CipherUpdate(self._ctx, byref(buf),
-                                   byref(cipher_out_len), c_char_p(data), l)
-        # buf is copied to a str object when we access buf.raw
-        return buf.raw[:cipher_out_len.value]
+        # EVP updates can emit an extra block. Keep the output buffer owned by
+        # this context so independent connections cannot overwrite each other.
+        if self._buf_size < l + 32:
+            self._buf_size = (l + 32) * 2
+            self._buf = create_string_buffer(self._buf_size)
+        r = self._libcrypto.EVP_CipherUpdate(
+            self._ctx, byref(self._buf), byref(cipher_out_len),
+            c_char_p(data), l)
+        if r != 1:
+            raise RuntimeError('cipher update failed')
+        # Copy only the produced bytes, not the full spare buffer capacity.
+        return self._buf[:cipher_out_len.value]
 
     def __del__(self):
-        self.clean()
+        try:
+            self.clean()
+        except Exception:
+            # A partially initialized object may be finalized at shutdown.
+            pass
 
     def clean(self):
-        if self._ctx:
-            if hasattr(libcrypto, "EVP_CIPHER_CTX_cleanup"):
-                libcrypto.EVP_CIPHER_CTX_cleanup(self._ctx)
-            else:
-                libcrypto.EVP_CIPHER_CTX_reset(self._ctx)
-            libcrypto.EVP_CIPHER_CTX_free(self._ctx)
+        ctx = self._ctx
+        self._ctx = None
+        if ctx:
+            # EVP_CIPHER_CTX_free performs cleanup itself. Clear ownership
+            # first so explicit cleanup and __del__ can never free it twice.
+            self._libcrypto.EVP_CIPHER_CTX_free(ctx)
 
 
 ciphers = {

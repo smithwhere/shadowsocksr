@@ -204,6 +204,7 @@ class TCPRelayHandler(object):
         self._fastopen_connected = False
         self._data_to_write_to_local = []
         self._data_to_write_to_remote = []
+        self._socks_buffer = b''
         self._udp_data_send_buffer = b''
         self._upstream_status = WAIT_STATUS_READING
         self._downstream_status = WAIT_STATUS_INIT
@@ -372,14 +373,23 @@ class TCPRelayHandler(object):
                     return False
             return True
         else:
+            # Keep replies and payload in order when a previous write blocked.
+            if sock == self._local_sock and self._data_to_write_to_local:
+                self._data_to_write_to_local.append(data)
+                self._update_stream(STREAM_DOWN, WAIT_STATUS_WRITING)
+                return True
+            if sock == self._remote_sock and self._data_to_write_to_remote:
+                self._data_to_write_to_remote.append(data)
+                self._update_stream(STREAM_UP, WAIT_STATUS_WRITING)
+                return True
             try:
-                if self._encrypt_correct:
-                    if sock == self._remote_sock:
-                        self._server.add_transfer_u(self._user, len(data))
-                self._update_activity(len(data))
                 if data:
                     l = len(data)
                     s = sock.send(data)
+                    if s:
+                        if self._encrypt_correct and sock == self._remote_sock:
+                            self._server.add_transfer_u(self._user, s)
+                        self._update_activity(s)
                     if s < l:
                         data = data[s:]
                         uncomplete = True
@@ -420,7 +430,7 @@ class TCPRelayHandler(object):
         return True
 
     def _handle_server_dns_resolved(self, error, remote_addr, server_addr, data):
-        if error:
+        if error or self._stage == STAGE_DESTROYED:
             return
         try:
             addrs = socket.getaddrinfo(server_addr, remote_addr[1], 0, socket.SOCK_DGRAM, socket.SOL_UDP)
@@ -587,6 +597,26 @@ class TCPRelayHandler(object):
     def _handle_stage_addr(self, ogn_data, data):
         try:
             if self._is_local:
+                data = self._socks_buffer + data
+                self._socks_buffer = data
+                if len(data) < 4:
+                    return
+                addrtype = common.ord(data[3])
+                if addrtype == common.ADDRTYPE_IPV4:
+                    request_length = 10
+                elif addrtype == common.ADDRTYPE_IPV6:
+                    request_length = 22
+                elif addrtype == common.ADDRTYPE_HOST:
+                    if len(data) < 5:
+                        return
+                    request_length = 7 + common.ord(data[4])
+                else:
+                    logging.error('unsupported SOCKS addrtype %d', addrtype)
+                    self.destroy()
+                    return
+                if len(data) < request_length:
+                    return
+                self._socks_buffer = b''
                 cmd = common.ord(data[1])
                 if cmd == CMD_UDP_ASSOCIATE:
                     logging.debug('UDP associate')
@@ -745,6 +775,8 @@ class TCPRelayHandler(object):
         return remote_sock
 
     def _handle_dns_resolved(self, result, error):
+        if self._stage == STAGE_DESTROYED:
+            return
         if error:
             self._log_error(error)
             self.destroy()
@@ -917,9 +949,21 @@ class TCPRelayHandler(object):
                     data = self._obfs.client_encode(data)
             self._write_to_sock(data, self._remote_sock)
         elif is_local and self._stage == STAGE_INIT:
+            self._socks_buffer += data
+            if len(self._socks_buffer) < 2:
+                return
+            greeting_length = 2 + common.ord(self._socks_buffer[1])
+            if len(self._socks_buffer) < greeting_length:
+                return
+            data = self._socks_buffer[greeting_length:]
+            self._socks_buffer = b''
             # TODO check auth method
             self._write_to_sock(b'\x05\00', self._local_sock)
+            if self._stage == STAGE_DESTROYED:
+                return
             self._stage = STAGE_ADDR
+            if data:
+                self._handle_stage_addr(ogn_data, data)
         elif self._stage == STAGE_CONNECTING:
             self._handle_stage_connecting(data)
         elif (is_local and self._stage == STAGE_ADDR) or \
@@ -1112,6 +1156,7 @@ class TCPRelayHandler(object):
             logging.debug('already destroyed')
             return
         self._stage = STAGE_DESTROYED
+        self._socks_buffer = b''
         if self._remote_address:
             logging.debug('destroy: %s:%d' %
                           self._remote_address)
@@ -1215,16 +1260,20 @@ class TCPRelay(object):
                             (listen_addr, listen_port))
         af, socktype, proto, canonname, sa = addrs[0]
         server_socket = socket.socket(af, socktype, proto)
-        server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server_socket.bind(sa)
-        server_socket.setblocking(False)
-        if config['fast_open']:
-            try:
-                server_socket.setsockopt(socket.SOL_TCP, 23, 5)
-            except socket.error:
-                logging.error('warning: fast open is not available')
-                self._config['fast_open'] = False
-        server_socket.listen(config.get('max_connect', 1024))
+        try:
+            server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server_socket.bind(sa)
+            server_socket.setblocking(False)
+            if config['fast_open']:
+                try:
+                    server_socket.setsockopt(socket.SOL_TCP, 23, 5)
+                except socket.error:
+                    logging.error('warning: fast open is not available')
+                    self._config['fast_open'] = False
+            server_socket.listen(config.get('max_connect', 1024))
+        except:
+            server_socket.close()
+            raise
         self._server_socket = server_socket
         self._server_socket_fd = server_socket.fileno()
         self._stat_counter = stat_counter
@@ -1263,7 +1312,7 @@ class TCPRelay(object):
             user_list = param[1].split(b',')
             if user_list:
                 for user in user_list:
-                    items = user.split(b':')
+                    items = user.split(b':', 1)
                     if len(items) == 2:
                         user_int_id = int(items[0])
                         uid = struct.pack('<I', user_int_id)
@@ -1290,7 +1339,9 @@ class TCPRelay(object):
         passwd = cfg['password']
         self.server_users[uid] = common.to_bytes(passwd)
         self.server_users_cfg[uid] = cfg
-        speed = cfg.get("speed_limit_per_user", 0)
+        speed = cfg.get("speed_limit_per_user",
+                        self._config.get("speed_limit_per_user", 0))
+        uid = struct.unpack('<I', uid)[0]
         if uid in self._speed_tester_u:
             self._speed_tester_u[uid].update_limit(speed)
         else:
@@ -1325,22 +1376,28 @@ class TCPRelay(object):
             self.server_transfer_dl = 0
 
     def speed_tester_u(self, uid):
+        tester = self._speed_tester_u.get(uid)
+        if tester is not None:
+            return tester
+        if isinstance(uid, bytes):
+            uid = struct.unpack('<I', uid)[0]
         if uid not in self._speed_tester_u:
-            if self.mu: #TODO
-                self._speed_tester_u[uid] = SpeedTester(self._config.get("speed_limit_per_user", 0))
-            else:
-                self._speed_tester_u[uid] = SpeedTester(self._config.get("speed_limit_per_user", 0))
+            self._speed_tester_u[uid] = SpeedTester(self._config.get("speed_limit_per_user", 0))
         return self._speed_tester_u[uid]
 
     def speed_tester_d(self, uid):
+        tester = self._speed_tester_d.get(uid)
+        if tester is not None:
+            return tester
+        if isinstance(uid, bytes):
+            uid = struct.unpack('<I', uid)[0]
         if uid not in self._speed_tester_d:
-            if self.mu: #TODO
-                self._speed_tester_d[uid] = SpeedTester(self._config.get("speed_limit_per_user", 0))
-            else:
-                self._speed_tester_d[uid] = SpeedTester(self._config.get("speed_limit_per_user", 0))
+            self._speed_tester_d[uid] = SpeedTester(self._config.get("speed_limit_per_user", 0))
         return self._speed_tester_d[uid]
 
     def update_limit(self, uid, max_speed):
+        if isinstance(uid, bytes):
+            uid = struct.unpack('<I', uid)[0]
         if uid in self._speed_tester_u:
             self._speed_tester_u[uid].update_limit(max_speed)
         if uid in self._speed_tester_d:
@@ -1455,22 +1512,33 @@ class TCPRelay(object):
 
     def handle_periodic(self):
         if self._closed:
-            if self._server_socket:
-                self._eventloop.removefd(self._server_socket_fd)
-                self._server_socket.close()
-                self._server_socket = None
-                logging.info('closed TCP port %d', self._listen_port)
-            for handler in list(self._fd_to_handlers.values()):
-                handler.destroy()
+            self.close()
+            return
         self._sweep_timeout()
 
     def close(self, next_tick=False):
         logging.debug('TCP close')
         self._closed = True
-        if not next_tick:
-            if self._eventloop:
-                self._eventloop.remove_periodic(self.handle_periodic)
-                self._eventloop.removefd(self._server_socket_fd)
+        if next_tick and self._eventloop:
+            return
+        loop = self._eventloop
+        self._eventloop = None
+        if loop:
+            try:
+                loop.remove_periodic(self.handle_periodic)
+            except ValueError:
+                # add_to_loop may have failed before periodic registration.
+                pass
+            if self._server_socket:
+                try:
+                    loop.removefd(self._server_socket_fd)
+                except (KeyError, OSError, IOError):
+                    # The listener may not yet have been registered.
+                    pass
+        if self._server_socket:
             self._server_socket.close()
-            for handler in list(self._fd_to_handlers.values()):
-                handler.destroy()
+            self._server_socket = None
+            self._server_socket_fd = None
+            logging.info('closed TCP port %d', self._listen_port)
+        for handler in list(self._fd_to_handlers.values()):
+            handler.destroy()

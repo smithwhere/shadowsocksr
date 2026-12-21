@@ -223,7 +223,8 @@ class EventLoop(object):
                         shell.print_exception(e)
             now = time.time()
             if asap or now - self._last_time >= TIMEOUT_PRECISION:
-                for callback in self._periodic_callbacks:
+                # A callback may remove itself or another closing relay.
+                for callback in list(self._periodic_callbacks):
                     callback()
                 self._last_time = now
             if events and not handle:

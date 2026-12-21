@@ -97,7 +97,7 @@ class http_simple(plain.plain):
         if self.server_info.port != 80:
             port = b':' + to_bytes(str(self.server_info.port))
         body = None
-        hosts = (self.server_info.obfs_param or self.server_info.host)
+        hosts = to_str(self.server_info.obfs_param or self.server_info.host)
         pos = hosts.find("#")
         if pos >= 0:
             body = hosts[pos + 1:].replace("\n", "\r\n")
@@ -108,7 +108,7 @@ class http_simple(plain.plain):
         http_head = b"GET /" + self.encode_head(headdata) + b" HTTP/1.1\r\n"
         http_head += b"Host: " + to_bytes(host) + port + b"\r\n"
         if body:
-            http_head += body + "\r\n\r\n"
+            http_head += to_bytes(body) + b"\r\n\r\n"
         else:
             http_head += b"User-Agent: " + random.choice(self.user_agent) + b"\r\n"
             http_head += b"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.8\r\nAccept-Encoding: gzip, deflate\r\nDNT: 1\r\nConnection: keep-alive\r\n\r\n"
@@ -118,12 +118,18 @@ class http_simple(plain.plain):
     def client_decode(self, buf):
         if self.has_recv_header:
             return (buf, False)
-        pos = buf.find(b'\r\n\r\n')
+        self.recv_buffer += buf
+        pos = self.recv_buffer.find(b'\r\n\r\n')
         if pos >= 0:
+            if pos > 65536:
+                raise ValueError('HTTP response header is too large')
             self.has_recv_header = True
-            return (buf[pos + 4:], False)
-        else:
-            return (b'', False)
+            data = self.recv_buffer[pos + 4:]
+            self.recv_buffer = b''
+            return (data, False)
+        if len(self.recv_buffer) > 65536:
+            raise ValueError('HTTP response header is too large')
+        return (b'', False)
 
     def server_encode(self, buf):
         if self.has_sent_header:
@@ -235,7 +241,7 @@ class http_post(http_simple):
         if self.server_info.port != 80:
             port = b':' + to_bytes(str(self.server_info.port))
         body = None
-        hosts = (self.server_info.obfs_param or self.server_info.host)
+        hosts = to_str(self.server_info.obfs_param or self.server_info.host)
         pos = hosts.find("#")
         if pos >= 0:
             body = hosts[pos + 1:].replace("\\n", "\r\n")
@@ -245,7 +251,7 @@ class http_post(http_simple):
         http_head = b"POST /" + self.encode_head(headdata) + b" HTTP/1.1\r\n"
         http_head += b"Host: " + to_bytes(host) + port + b"\r\n"
         if body:
-            http_head += body + "\r\n\r\n"
+            http_head += to_bytes(body) + b"\r\n\r\n"
         else:
             http_head += b"User-Agent: " + random.choice(self.user_agent) + b"\r\n"
             http_head += b"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.8\r\nAccept-Encoding: gzip, deflate\r\n"

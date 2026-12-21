@@ -7,10 +7,12 @@ except ImportError:  # Python 2 and 3.3
 	from imp import reload
 
 
-def load(name):
+def load(name, strict=False):
 	try:
 		return reload(__import__(name))
 	except Exception:
+		if strict:
+			raise
 		# Let loads() try the next configuration module.
 		return None
 

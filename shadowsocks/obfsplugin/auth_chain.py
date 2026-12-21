@@ -352,11 +352,11 @@ class auth_chain_a(auth_base):
 
         if b':' in to_bytes(self.server_info.protocol_param):
             try:
-                items = to_bytes(self.server_info.protocol_param).split(b':')
-                self.user_key = items[1]
+                items = to_bytes(self.server_info.protocol_param).split(b':', 1)
                 uid = struct.pack('<I', int(items[0]))
-            except:
-                uid = os.urandom(4)
+            except (ValueError, TypeError, struct.error):
+                raise ValueError('invalid protocol_param user ID')
+            self.user_key = items[1]
         else:
             uid = os.urandom(4)
         if self.user_key is None:
@@ -563,11 +563,11 @@ class auth_chain_a(auth_base):
         if self.user_key is None:
             if b':' in to_bytes(self.server_info.protocol_param):
                 try:
-                    items = to_bytes(self.server_info.protocol_param).split(':')
-                    self.user_key = self.hashfunc(items[1]).digest()
+                    items = to_bytes(self.server_info.protocol_param).split(b':', 1)
                     self.user_id = struct.pack('<I', int(items[0]))
-                except:
-                    pass
+                except (ValueError, TypeError, struct.error):
+                    raise ValueError('invalid protocol_param user ID')
+                self.user_key = items[1]
             if self.user_key is None:
                 self.user_id = os.urandom(4)
                 self.user_key = self.server_info.key

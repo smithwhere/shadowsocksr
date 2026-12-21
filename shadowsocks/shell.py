@@ -53,17 +53,10 @@ def print_exception(e):
         traceback.print_exc()
 
 def __version():
-    version_str = ''
-    try:
-        import pkg_resources
-        version_str = pkg_resources.get_distribution('shadowsocks').version
-    except Exception:
-        try:
-            from shadowsocks import version
-            version_str = version.version()
-        except Exception:
-            pass
-    return version_str
+    # The imported source is authoritative, even when an unrelated historical
+    # shadowsocks distribution is installed alongside this checkout.
+    from shadowsocks import version
+    return version.version()
 
 def print_shadowsocks():
     print('ShadowsocksR %s' % __version())
@@ -245,8 +238,17 @@ def get_config(is_local):
     config['udp_cache'] = int(config.get('udp_cache', 64))
     config['fast_open'] = config.get('fast_open', False)
     config['workers'] = config.get('workers', 1)
-    config['pid-file'] = config.get('pid-file', '/var/run/shadowsocksr.pid')
-    config['log-file'] = config.get('log-file', '/var/log/shadowsocksr.log')
+    config['pid-file'] = to_str(config.get('pid-file', '/var/run/shadowsocksr.pid'))
+    config['log-file'] = to_str(config.get('log-file', '/var/log/shadowsocksr.log'))
+    # JSON decoding deliberately keeps passwords as UTF-8 bytes. Only textual
+    # process/address controls are normalized here, matching the CLI path.
+    for name in ('daemon', 'user', 'server_ipv6', 'manager_address',
+                 'out_bind', 'out_bindv6'):
+        if config.get(name) is not None:
+            config[name] = to_str(config[name])
+    if (config.get('server_ipv6') or '').startswith('[') and \
+            config['server_ipv6'].endswith(']'):
+        config['server_ipv6'] = config['server_ipv6'][1:-1]
     config['verbose'] = config.get('verbose', False)
     config['connect_verbose_info'] = config.get('connect_verbose_info', 0)
     config['local_address'] = to_str(config.get('local_address', '127.0.0.1'))
@@ -336,7 +338,7 @@ General options:
   -q, -qq                quiet mode, only show warnings/errors
   --version              show version information
 
-Online help: <https://github.com/shadowsocks/shadowsocks>
+Online help: <https://github.com/smithwhere/shadowsocksr>
 ''')
 
 
@@ -369,7 +371,7 @@ General options:
   -q, -qq                quiet mode, only show warnings/errors
   --version              show version information
 
-Online help: <https://github.com/shadowsocks/shadowsocks>
+Online help: <https://github.com/smithwhere/shadowsocksr>
 ''')
 
 
@@ -403,41 +405,42 @@ class JSFormat:
         self.state = 0
 
     def push(self, ch):
-        ch = ord(ch)
         if self.state == 0:
-            if ch == ord('"'):
+            if ch == '"':
                 self.state = 1
-                return to_str(chr(ch))
-            elif ch == ord('/'):
+            elif ch == '/':
                 self.state = 3
-            else:
-                return to_str(chr(ch))
+                return ''
+            return ch
         elif self.state == 1:
-            if ch == ord('"'):
+            if ch == '"':
                 self.state = 0
-                return to_str(chr(ch))
-            elif ch == ord('\\'):
+            elif ch == '\\':
                 self.state = 2
-            return to_str(chr(ch))
+            return ch
         elif self.state == 2:
+            # The backslash was already emitted. Preserve its next character
+            # exactly, including escaped backslashes, Unicode and controls.
             self.state = 1
-            if ch == ord('"'):
-                return to_str(chr(ch))
-            return "\\" + to_str(chr(ch))
+            return ch
         elif self.state == 3:
-            if ch == ord('/'):
+            if ch == '/':
                 self.state = 4
             else:
-                return "/" + to_str(chr(ch))
-        elif self.state == 4:
-            if ch == ord('\n'):
                 self.state = 0
-                return "\n"
-        return ""
+                return '/' + self.push(ch)
+        elif self.state == 4:
+            if ch in '\r\n':
+                self.state = 0
+                return ch
+        return ''
+
+    def finish(self):
+        return '/' if self.state == 3 else ''
 
 def remove_comment(json):
     fmt = JSFormat()
-    return "".join([fmt.push(c) for c in json])
+    return ''.join([fmt.push(c) for c in json]) + fmt.finish()
 
 
 def parse_json_in_str(data):

@@ -64,6 +64,7 @@ class tls_ticket_auth(plain.plain):
         self.handshake_status = 0
         self.send_buffer = b''
         self.recv_buffer = b''
+        self._client_handshake_received = False
         self.client_id = b''
         self.max_time_dif = 60 * 60 * 24 # time dif (second) setting
         self.tls_version = b'\x03\x03'
@@ -105,7 +106,7 @@ class tls_ticket_auth(plain.plain):
             self.handshake_status = 1
             data = self.tls_version + self.pack_auth_data(self.server_info.data.client_id) + b"\x20" + self.server_info.data.client_id + binascii.unhexlify(b"001cc02bc02fcca9cca8cc14cc13c00ac014c009c013009c0035002f000a" + b"0100")
             ext = binascii.unhexlify(b"ff01000100")
-            host = self.server_info.obfs_param or self.server_info.host
+            host = to_str(self.server_info.obfs_param or self.server_info.host)
             if host and host[-1] in string.digits:
                 host = ''
             hosts = host.split(',')
@@ -135,33 +136,64 @@ class tls_ticket_auth(plain.plain):
             return ret
         return b''
 
+    def _client_decode_records(self):
+        chunks = []
+        while len(self.recv_buffer) >= 5:
+            if ord(self.recv_buffer[0]) != 0x17:
+                raise Exception('client_decode appdata error')
+            size = struct.unpack('>H', self.recv_buffer[3:5])[0]
+            if len(self.recv_buffer) < size + 5:
+                break
+            chunks.append(self.recv_buffer[5:size + 5])
+            self.recv_buffer = self.recv_buffer[size + 5:]
+        return b''.join(chunks)
+
     def client_decode(self, buf):
         if self.handshake_status == -1:
             return (buf, False)
 
-        if self.handshake_status == 8:
-            ret = b''
-            self.recv_buffer += buf
-            while len(self.recv_buffer) > 5:
-                if ord(self.recv_buffer[0]) != 0x17:
-                    logging.info("data = %s" % (binascii.hexlify(self.recv_buffer)))
-                    raise Exception('server_decode appdata error')
-                size = struct.unpack('>H', self.recv_buffer[3:5])[0]
-                if len(self.recv_buffer) < size + 5:
-                    break
-                buf = self.recv_buffer[5:size+5]
-                ret += buf
-                self.recv_buffer = self.recv_buffer[size+5:]
-            return (ret, False)
+        self.recv_buffer += buf
+        if self.handshake_status == 8 or self._client_handshake_received:
+            return (self._client_decode_records(), False)
 
-        if len(buf) < 11 + 32 + 1 + 32:
-            raise Exception('client_decode data error')
-        verify = buf[11:33]
-        if hmac.new(self.server_info.key + self.server_info.data.client_id, verify, hashlib.sha1).digest()[:10] != buf[33:43]:
-            raise Exception('client_decode data error')
-        if hmac.new(self.server_info.key + self.server_info.data.client_id, buf[:-10], hashlib.sha1).digest()[:10] != buf[-10:]:
-            raise Exception('client_decode data error')
-        return (b'', True)
+        # A read may contain part of a record, several handshake records, or
+        # the complete flight followed by application data. Locate Finished
+        # using record lengths before checking the original flight MACs.
+        data = self.recv_buffer
+        offset = 0
+        saw_change_cipher_spec = False
+        while len(data) - offset >= 5:
+            record_type = ord(data[offset])
+            if data[offset + 1:offset + 3] != self.tls_version:
+                raise Exception('client_decode data error')
+            size = struct.unpack('>H', data[offset + 3:offset + 5])[0]
+            end = offset + 5 + size
+            if end > 65536:
+                raise Exception('client_decode handshake is too large')
+            if len(data) < end:
+                return (b'', False)
+            if saw_change_cipher_spec:
+                if record_type != 0x16 or size < 10:
+                    raise Exception('client_decode data error')
+                flight = data[:end]
+                if len(flight) < 11 + 32 + 1 + 32:
+                    raise Exception('client_decode data error')
+                key = self.server_info.key + self.server_info.data.client_id
+                if hmac.new(key, flight[11:33], hashlib.sha1).digest()[:10] != flight[33:43]:
+                    raise Exception('client_decode data error')
+                if hmac.new(key, flight[:-10], hashlib.sha1).digest()[:10] != flight[-10:]:
+                    raise Exception('client_decode data error')
+                self.recv_buffer = data[end:]
+                self._client_handshake_received = True
+                return (self._client_decode_records(), True)
+            if record_type == 0x14:
+                if offset == 0 or data[offset + 5:end] != b'\x01':
+                    raise Exception('client_decode data error')
+                saw_change_cipher_spec = True
+            elif record_type != 0x16:
+                raise Exception('client_decode data error')
+            offset = end
+        return (b'', False)
 
     def server_encode(self, buf):
         if self.handshake_status == -1:
@@ -207,7 +239,7 @@ class tls_ticket_auth(plain.plain):
         if (self.handshake_status & 4) == 4:
             ret = b''
             self.recv_buffer += buf
-            while len(self.recv_buffer) > 5:
+            while len(self.recv_buffer) >= 5:
                 if ord(self.recv_buffer[0]) != 0x17 or ord(self.recv_buffer[1]) != 0x3 or ord(self.recv_buffer[2]) != 0x3:
                     logging.info("data = %s" % (binascii.hexlify(self.recv_buffer)))
                     raise Exception('server_decode appdata error')
@@ -223,7 +255,7 @@ class tls_ticket_auth(plain.plain):
             buf = self.recv_buffer
             verify = buf
             if len(buf) < 11:
-                raise Exception('server_decode data error')
+                return (b'', False, False)
             if not match_begin(buf, b"\x14" + self.tls_version + b"\x00\x01\x01"): #ChangeCipherSpec
                 raise Exception('server_decode data error')
             buf = buf[6:]
@@ -244,7 +276,7 @@ class tls_ticket_auth(plain.plain):
         self.recv_buffer += buf
         buf = self.recv_buffer
         ogn_buf = buf
-        if len(buf) < 3:
+        if len(buf) < 5:
             return (b'', False, False)
         if not match_begin(buf, b'\x16\x03\x01'):
             return self.decode_error_return(ogn_buf)

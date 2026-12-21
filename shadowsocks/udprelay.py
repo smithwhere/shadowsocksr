@@ -162,7 +162,7 @@ class UDPRelay(object):
         self.server_user_transfer_ul = {}
         self.server_user_transfer_dl = {}
 
-        if common.to_bytes(config['protocol']) in obfs.mu_protocol():
+        if common.to_str(config['protocol']) in obfs.mu_protocol():
             self._update_users(None, None)
 
         self.protocol_data = obfs.obfs(config['protocol']).init_data()
@@ -211,8 +211,12 @@ class UDPRelay(object):
                             (self._listen_addr, self._listen_port))
         af, socktype, proto, canonname, sa = addrs[0]
         server_socket = socket.socket(af, socktype, proto)
-        server_socket.bind((self._listen_addr, self._listen_port))
-        server_socket.setblocking(False)
+        try:
+            server_socket.bind((self._listen_addr, self._listen_port))
+            server_socket.setblocking(False)
+        except:
+            server_socket.close()
+            raise
         self._server_socket = server_socket
         self._stat_callback = stat_callback
 
@@ -241,7 +245,7 @@ class UDPRelay(object):
             user_list = param[1].split(b',')
             if user_list:
                 for user in user_list:
-                    items = user.split(b':')
+                    items = user.split(b':', 1)
                     if len(items) == 2:
                         user_int_id = int(items[0])
                         uid = struct.pack('<I', user_int_id)
@@ -394,7 +398,7 @@ class UDPRelay(object):
             self._handle_server_dns_resolved("", (server_addr, server_port), server_addr, (data, r_addr, uid, header_length))
 
     def _handle_server_dns_resolved(self, error, remote_addr, server_addr, params):
-        if error:
+        if error or self._closed:
             return
         data, r_addr, uid, header_length = params
         user_id = self._listen_port
@@ -627,15 +631,7 @@ class UDPRelay(object):
 
     def handle_periodic(self):
         if self._closed:
-            self._cache.clear(0)
-            self._cache_dns_client.clear(0)
-            if self._eventloop:
-                self._eventloop.remove_periodic(self.handle_periodic)
-                self._eventloop.remove(self._server_socket)
-            if self._server_socket:
-                self._server_socket.close()
-                self._server_socket = None
-                logging.info('closed UDP port %d', self._listen_port)
+            self.close()
         else:
             before_sweep_size = len(self._sockets)
             self._cache.sweep()
@@ -647,10 +643,29 @@ class UDPRelay(object):
     def close(self, next_tick=False):
         logging.debug('UDP close')
         self._closed = True
-        if not next_tick:
-            if self._eventloop:
-                self._eventloop.remove_periodic(self.handle_periodic)
-                self._eventloop.remove(self._server_socket)
-            self._server_socket.close()
+        if next_tick and self._eventloop:
+            return
+        loop = self._eventloop
+        try:
+            # Cached clients need the loop until they have been unregistered.
             self._cache.clear(0)
             self._cache_dns_client.clear(0)
+        finally:
+            self._eventloop = None
+            sock = self._server_socket
+            self._server_socket = None
+            try:
+                if loop:
+                    try:
+                        loop.remove_periodic(self.handle_periodic)
+                    except ValueError:
+                        pass
+                    if sock:
+                        try:
+                            loop.remove(sock)
+                        except (KeyError, OSError, IOError):
+                            pass
+            finally:
+                if sock:
+                    sock.close()
+                    logging.info('closed UDP port %d', self._listen_port)

@@ -45,10 +45,11 @@ def main():
     if not config.get('dns_ipv6', False):
         asyncdns.IPV6_CONNECTION_SUPPORT = False
 
-    daemon.daemon_exec(config)
-    logging.info("local start with protocol[%s] password [%s] method [%s] obfs [%s] obfs_param [%s]" %
-            (config['protocol'], config['password'], config['method'], config['obfs'], config['obfs_param']))
+    daemon_config = daemon.prepare_daemon(config)
+    logging.info('local start with protocol[%s] method[%s] obfs[%s]',
+                 config['protocol'], config['method'], config['obfs'])
 
+    dns_resolver = tcp_server = udp_server = None
     try:
         logging.info("starting local at %s:%d" %
                      (config['local_address'], config['local_port']))
@@ -56,16 +57,17 @@ def main():
         dns_resolver = asyncdns.DNSResolver()
         tcp_server = tcprelay.TCPRelay(config, dns_resolver, True)
         udp_server = udprelay.UDPRelay(config, dns_resolver, True)
+        daemon.daemon_exec(daemon_config)
         loop = eventloop.EventLoop()
         dns_resolver.add_to_loop(loop)
         tcp_server.add_to_loop(loop)
         udp_server.add_to_loop(loop)
 
         def handler(signum, _):
-            logging.warn('received SIGQUIT, doing graceful shutting down..')
-            tcp_server.close(next_tick=True)
-            udp_server.close(next_tick=True)
+            logging.warning('received termination signal, shutting down..')
+            loop.stop()
         signal.signal(getattr(signal, 'SIGQUIT', signal.SIGTERM), handler)
+        signal.signal(signal.SIGTERM, handler)
 
         def int_handler(signum, _):
             sys.exit(1)
@@ -76,6 +78,14 @@ def main():
     except Exception as e:
         shell.print_exception(e)
         sys.exit(1)
+    finally:
+        # Also release a successfully created TCP listener if UDP setup fails.
+        for resource in (tcp_server, udp_server, dns_resolver):
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception as e:
+                    shell.print_exception(e)
 
 if __name__ == '__main__':
     main()

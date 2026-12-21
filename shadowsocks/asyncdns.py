@@ -23,6 +23,7 @@ import socket
 import struct
 import re
 import logging
+import time
 
 if __name__ == '__main__':
     import sys
@@ -79,6 +80,7 @@ QCLASS_IN = 1
 
 def detect_ipv6_supprot():
     if 'has_ipv6' in dir(socket):
+        s = None
         try:
             s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
             s.connect(('::1', 0))
@@ -86,6 +88,9 @@ def detect_ipv6_supprot():
             return True
         except:
             pass
+        finally:
+            if s is not None:
+                s.close()
     print('IPv6 not support')
     return False
 
@@ -171,7 +176,7 @@ def parse_record(data, offset, question=False):
     nlen, name = parse_name(data, offset)
     if not question:
         record_type, record_class, record_ttl, record_rdlength = struct.unpack(
-            '!HHiH', data[offset + nlen:offset + nlen + 10]
+            '!HHIH', data[offset + nlen:offset + nlen + 10]
         )
         ip = parse_ip(record_type, data, record_rdlength, offset + nlen + 10)
         return nlen + 10 + record_rdlength, \
@@ -237,6 +242,7 @@ def parse_response(data):
                 response.questions.append((an[1], an[2], an[3]))
             for an in ans:
                 response.answers.append((an[1], an[2], an[3]))
+                response.answer_ttls.append(an[4])
             return response
     except Exception as e:
         shell.print_exception(e)
@@ -244,9 +250,10 @@ def parse_response(data):
 
 
 def is_valid_hostname(hostname):
-    if len(hostname) > 255:
+    hostname = common.to_bytes(hostname)
+    if not hostname or len(hostname) > 255:
         return False
-    if hostname[-1] == b'.':
+    if hostname.endswith(b'.'):
         hostname = hostname[:-1]
     return all(VALID_HOSTNAME.match(x) for x in hostname.split(b'.'))
 
@@ -256,6 +263,7 @@ class DNSResponse(object):
         self.hostname = None
         self.questions = []  # each: (addr, type, class)
         self.answers = []  # each: (addr, type, class)
+        self.answer_ttls = []  # parallel to answers; retain its public shape
 
     def __str__(self):
         return '%s: %s' % (self.hostname, str(self.answers))
@@ -356,30 +364,44 @@ class DNSResolver(object):
         loop.add_periodic(self.handle_periodic)
 
     def _call_callback(self, hostname, ip, error=None):
-        callbacks = self._hostname_to_cb.get(hostname, [])
+        callbacks = self._hostname_to_cb.pop(hostname, [])
+        self._hostname_status.pop(hostname, None)
+        # Detach this query before invoking callbacks, which may resolve again.
         for callback in callbacks:
-            if callback in self._cb_to_hostname:
-                del self._cb_to_hostname[callback]
-            if ip or error:
+            hostnames = self._cb_to_hostname.get(callback)
+            if hostnames:
+                hostnames.discard(hostname)
+                if not hostnames:
+                    del self._cb_to_hostname[callback]
+        if not ip and not error:
+            error = Exception('unable to parse hostname %s' % hostname)
+        for callback in callbacks:
+            try:
                 callback((hostname, ip), error)
-            else:
-                callback((hostname, None),
-                         Exception('unable to parse hostname %s' % hostname))
-        if hostname in self._hostname_to_cb:
-            del self._hostname_to_cb[hostname]
-        if hostname in self._hostname_status:
-            del self._hostname_status[hostname]
+            except Exception as e:
+                shell.print_exception(e)
 
     def _handle_data(self, data):
         response = parse_response(data)
         if response and response.hostname:
             hostname = response.hostname
             ip = None
-            for answer in response.answers:
+            ttl = 0
+            for index, answer in enumerate(response.answers):
                 if answer[1] in (QTYPE_A, QTYPE_AAAA) and \
                         answer[2] == QCLASS_IN:
                     ip = answer[0]
+                    ttl = response.answer_ttls[index]
                     break
+            if ip:
+                # An address reached through an alias must not outlive it.
+                for index, answer in enumerate(response.answers):
+                    if answer[1] == QTYPE_CNAME and answer[2] == QCLASS_IN:
+                        ttl = min(ttl, response.answer_ttls[index])
+                if ttl > 0:
+                    self._cache[hostname] = (ip, time.time() + ttl)
+                elif hostname in self._cache:
+                    del self._cache[hostname]
             if IPV6_CONNECTION_SUPPORT:
                 if not ip and self._hostname_status.get(hostname, STATUS_IPV4) \
                         == STATUS_IPV6:
@@ -387,7 +409,6 @@ class DNSResolver(object):
                     self._send_req(hostname, QTYPE_A)
                 else:
                     if ip:
-                        self._cache[hostname] = ip
                         self._call_callback(hostname, ip)
                     elif self._hostname_status.get(hostname, None) == STATUS_IPV4:
                         for question in response.questions:
@@ -401,7 +422,6 @@ class DNSResolver(object):
                     self._send_req(hostname, QTYPE_AAAA)
                 else:
                     if ip:
-                        self._cache[hostname] = ip
                         self._call_callback(hostname, ip)
                     elif self._hostname_status.get(hostname, None) == STATUS_IPV6:
                         for question in response.questions:
@@ -432,9 +452,8 @@ class DNSResolver(object):
         self._cache.sweep()
 
     def remove_callback(self, callback):
-        hostname = self._cb_to_hostname.get(callback)
-        if hostname:
-            del self._cb_to_hostname[callback]
+        hostnames = self._cb_to_hostname.pop(callback, ())
+        for hostname in hostnames:
             arr = self._hostname_to_cb.get(hostname, None)
             if arr:
                 arr.remove(callback)
@@ -455,54 +474,67 @@ class DNSResolver(object):
             hostname = hostname.encode('utf8')
         if not hostname:
             callback(None, Exception('empty hostname'))
+            return
         elif common.is_ip(hostname):
             callback((hostname, hostname), None)
-        elif hostname in self._hosts:
-            logging.debug('hit hosts: %s', hostname)
-            ip = self._hosts[hostname]
-            callback((hostname, ip), None)
-        elif hostname in self._cache:
-            logging.debug('hit cache: %s', hostname)
-            ip = self._cache[hostname]
-            callback((hostname, ip), None)
-        else:
+            return
+        # DNS wire names do not retain the optional root-label dot.
+        if hostname.endswith(b'.'):
             if not is_valid_hostname(hostname):
                 callback(None, Exception('invalid hostname: %s' % hostname))
                 return
-            if False:
-                addrs = socket.getaddrinfo(hostname, 0, 0,
-                                       socket.SOCK_DGRAM, socket.SOL_UDP)
-                if addrs:
-                    af, socktype, proto, canonname, sa = addrs[0]
-                    logging.debug('DNS resolve %s %s' % (hostname, sa[0]) )
-                    self._cache[hostname] = sa[0]
-                    callback((hostname, sa[0]), None)
-                    return
-            arr = self._hostname_to_cb.get(hostname, None)
-            if not arr:
-                if IPV6_CONNECTION_SUPPORT:
-                    self._hostname_status[hostname] = STATUS_IPV6
-                    self._send_req(hostname, QTYPE_AAAA)
-                else:
-                    self._hostname_status[hostname] = STATUS_IPV4
-                    self._send_req(hostname, QTYPE_A)
-                self._hostname_to_cb[hostname] = [callback]
-                self._cb_to_hostname[callback] = hostname
-            else:
+            hostname = hostname[:-1]
+        if hostname in self._hosts:
+            logging.debug('hit hosts: %s', hostname)
+            ip = self._hosts[hostname]
+            callback((hostname, ip), None)
+            return
+        if hostname in self._cache:
+            ip, expires_at = self._cache[hostname]
+            if time.time() < expires_at:
+                logging.debug('hit cache: %s', hostname)
+                callback((hostname, ip), None)
+                return
+            del self._cache[hostname]
+        if not is_valid_hostname(hostname):
+            callback(None, Exception('invalid hostname: %s' % hostname))
+            return
+        arr = self._hostname_to_cb.get(hostname)
+        if arr is None:
+            self._hostname_to_cb[hostname] = [callback]
+            self._hostname_status[hostname] = STATUS_IPV6 if \
+                IPV6_CONNECTION_SUPPORT else STATUS_IPV4
+        else:
+            if callback not in arr:
                 arr.append(callback)
-                # TODO send again only if waited too long
-                if IPV6_CONNECTION_SUPPORT:
-                    self._send_req(hostname, QTYPE_AAAA)
-                else:
-                    self._send_req(hostname, QTYPE_A)
+        self._cb_to_hostname.setdefault(callback, set()).add(hostname)
+        # Register both directions before sending, including coalesced waiters.
+        if IPV6_CONNECTION_SUPPORT:
+            self._send_req(hostname, QTYPE_AAAA)
+        else:
+            self._send_req(hostname, QTYPE_A)
 
     def close(self):
-        if self._sock:
-            if self._loop:
-                self._loop.remove_periodic(self.handle_periodic)
-                self._loop.remove(self._sock)
-            self._sock.close()
-            self._sock = None
+        loop, sock = self._loop, self._sock
+        self._loop = None
+        self._sock = None
+        self._hostname_to_cb.clear()
+        self._cb_to_hostname.clear()
+        self._hostname_status.clear()
+        try:
+            if loop:
+                try:
+                    loop.remove_periodic(self.handle_periodic)
+                except ValueError:
+                    pass
+                if sock:
+                    try:
+                        loop.remove(sock)
+                    except (KeyError, OSError, IOError):
+                        pass
+        finally:
+            if sock:
+                sock.close()
 
 
 def test():

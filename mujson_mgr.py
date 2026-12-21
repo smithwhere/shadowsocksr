@@ -9,29 +9,46 @@ import getopt
 import sys
 import json
 import base64
+import copy
+from contextlib import contextmanager
+import json_store
 
 
 class MuJsonLoader(object):
 	def __init__(self):
 		self.json = None
+		self._loaded_path = None
+		self._original = None
 
 	def load(self, path):
-		l = "[]"
-		try:
-			with open(path, 'rb+') as f:
-				l = f.read().decode('utf8')
-		except:
-			pass
-		self.json = json.loads(l)
+		self.json = json_store.read_json(path, create=True)
+		self._loaded_path = json_store.canonical_path(path)
+		self._original = copy.deepcopy(self.json)
 
 	def save(self, path):
 		if self.json is not None:
-			output = json.dumps(self.json, sort_keys=True, indent=4, separators=(',', ': '))
-			with open(path, 'a'):
-				pass
-			with open(path, 'rb+') as f:
-				f.write(output.encode('utf8'))
-				f.truncate()
+			with json_store.transaction(path, create=True) as rows:
+				if self._loaded_path == json_store.canonical_path(path):
+					if rows != self._original:
+						raise json_store.JsonConflictError('user database changed; reload before saving')
+				elif rows:
+					raise json_store.JsonConflictError('load the user database before replacing it')
+				rows[:] = self.json
+			self._loaded_path = json_store.canonical_path(path)
+			self._original = copy.deepcopy(self.json)
+
+	@contextmanager
+	def transaction(self, path):
+		previous = self.json
+		try:
+			with json_store.transaction(path, create=True) as rows:
+				self.json = rows
+				yield rows
+		except BaseException:
+			self.json = previous
+			raise
+		self._loaded_path = json_store.canonical_path(path)
+		self._original = copy.deepcopy(self.json)
 
 
 class MuMgr(object):
@@ -132,64 +149,67 @@ class MuMgr(object):
 		up['passwd'] = self.rand_pass()
 		up.update(user)
 
-		self.data.load(self.config_path)
-		for row in self.data.json:
-			match = False
-			if 'user' in user and row['user'] == user['user']:
-				match = True
-			if 'port' in user and row['port'] == user['port']:
-				match = True
-			if match:
-				print("user [%s] port [%s] already exist" % (row['user'], row['port']))
-				return
-		self.data.json.append(up)
+		with self.data.transaction(self.config_path) as rows:
+			for row in rows:
+				match = False
+				if 'user' in user and row['user'] == user['user']:
+					match = True
+				if 'port' in user and row['port'] == user['port']:
+					match = True
+				if match:
+					print("user [%s] port [%s] already exist" % (row['user'], row['port']))
+					return
+			rows.append(up)
 		print("### add user info %s" % self.userinfo(up))
-		self.data.save(self.config_path)
 
 	def edit(self, user):
-		self.data.load(self.config_path)
-		for row in self.data.json:
-			match = True
-			if 'user' in user and row['user'] != user['user']:
-				match = False
-			if 'port' in user and row['port'] != user['port']:
-				match = False
-			if match:
-				print("edit user [%s]" % (row['user'],))
-				row.update(user)
-				print("### new user info %s" % self.userinfo(row))
-				break
-		self.data.save(self.config_path)
+		updated = None
+		with self.data.transaction(self.config_path) as rows:
+			for row in rows:
+				match = True
+				if 'user' in user and row['user'] != user['user']:
+					match = False
+				if 'port' in user and row['port'] != user['port']:
+					match = False
+				if match:
+					row.update(user)
+					updated = row
+					break
+		if updated is not None:
+			print("edit user [%s]" % (updated['user'],))
+			print("### new user info %s" % self.userinfo(updated))
 
 	def delete(self, user):
-		self.data.load(self.config_path)
-		index = 0
-		for row in self.data.json:
-			match = True
-			if 'user' in user and row['user'] != user['user']:
-				match = False
-			if 'port' in user and row['port'] != user['port']:
-				match = False
-			if match:
-				print("delete user [%s]" % row['user'])
-				del self.data.json[index]
-				break
-			index += 1
-		self.data.save(self.config_path)
+		deleted = None
+		with self.data.transaction(self.config_path) as rows:
+			for index, row in enumerate(rows):
+				match = True
+				if 'user' in user and row['user'] != user['user']:
+					match = False
+				if 'port' in user and row['port'] != user['port']:
+					match = False
+				if match:
+					deleted = row['user']
+					del rows[index]
+					break
+		if deleted is not None:
+			print("delete user [%s]" % deleted)
 
 	def clear_ud(self, user):
 		up = {'u': 0, 'd': 0}
-		self.data.load(self.config_path)
-		for row in self.data.json:
-			match = True
-			if 'user' in user and row['user'] != user['user']:
-				match = False
-			if 'port' in user and row['port'] != user['port']:
-				match = False
-			if match:
-				row.update(up)
-				print("clear user [%s]" % row['user'])
-		self.data.save(self.config_path)
+		cleared = []
+		with self.data.transaction(self.config_path) as rows:
+			for row in rows:
+				match = True
+				if 'user' in user and row['user'] != user['user']:
+					match = False
+				if 'port' in user and row['port'] != user['port']:
+					match = False
+				if match:
+					row.update(up)
+					cleared.append(row['user'])
+		for name in cleared:
+			print("clear user [%s]" % name)
 
 	def list_user(self, user):
 		self.data.load(self.config_path)

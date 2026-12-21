@@ -22,6 +22,8 @@ import sys
 import os
 import logging
 import signal
+import socket
+import errno
 
 if __name__ == '__main__':
     import inspect
@@ -32,29 +34,111 @@ from shadowsocks import shell, daemon, eventloop, tcprelay, udprelay, \
     asyncdns, manager, common
 
 
+def _close_resources(resources):
+    for resource in resources:
+        if resource is not None:
+            try:
+                resource.close()
+            except Exception as e:
+                shell.print_exception(e)
+
+
+def _covers_ipv4(relay, ipv6_address, ipv4_address):
+    """Only skip a second bind when the real IPv6 socket also accepts IPv4."""
+    if ipv6_address != '::' or common.is_ip(ipv4_address) != socket.AF_INET:
+        return False
+    try:
+        sock = relay._server_socket
+        return sock.family == socket.AF_INET6 and \
+            sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY) == 0
+    except (AttributeError, OSError, socket.error):
+        return False
+
+
+def _create_servers(config, dns_resolver, tcp_servers, udp_servers):
+    stat_counter = None if int(config['workers']) > 1 else {}
+    config_password = config.get('password', 'm')
+    for port, password_obfs in config['port_password'].items():
+        a_config = config.copy()
+        del a_config['port_password']
+        a_config['server_port'] = int(port)
+        if isinstance(password_obfs, list):
+            a_config['password'] = password_obfs[0]
+            a_config['obfs'] = common.to_str(password_obfs[1])
+            if len(password_obfs) > 2:
+                a_config['protocol'] = common.to_str(password_obfs[2])
+        elif isinstance(password_obfs, dict):
+            a_config['password'] = password_obfs.get('password', config_password)
+            for name in ('method', 'protocol', 'protocol_param', 'obfs',
+                         'obfs_param', 'out_bind', 'out_bindv6'):
+                a_config[name] = common.to_str(password_obfs.get(name, config.get(name, '')))
+        else:
+            a_config['password'] = password_obfs
+        logging.info('server start with protocol[%s] method[%s] obfs[%s]',
+                     a_config.get('protocol', 'origin'), a_config['method'],
+                     a_config.get('obfs', 'plain'))
+
+        ipv6 = common.to_str(a_config.get('server_ipv6') or '')
+        if ipv6.startswith('[') and ipv6.endswith(']'):
+            ipv6 = ipv6[1:-1]
+        ipv4 = common.to_str(a_config['server'])
+        tcp_covered = udp_covered = False
+        if ipv6:
+            v6_config = a_config.copy()
+            v6_config['server'] = ipv6
+            v6_config['server_ipv6'] = ipv6
+            logging.info('starting server at [%s]:%d', ipv6, int(port))
+            tcp_count, udp_count = len(tcp_servers), len(udp_servers)
+            try:
+                tcp = tcprelay.TCPRelay(v6_config, dns_resolver, False, stat_counter=stat_counter)
+                tcp_servers.append(tcp)
+                udp = udprelay.UDPRelay(v6_config, dns_resolver, False, stat_counter=stat_counter)
+                udp_servers.append(udp)
+                tcp_covered = ipv4 == ipv6 or _covers_ipv4(tcp, ipv6, ipv4)
+                udp_covered = ipv4 == ipv6 or _covers_ipv4(udp, ipv6, ipv4)
+            except (OSError, socket.error) as error:
+                unavailable = (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT,
+                               errno.EADDRNOTAVAIL)
+                if ipv6 != '::' or common.is_ip(ipv4) != socket.AF_INET or \
+                        getattr(error, 'errno', None) not in unavailable:
+                    raise
+                # The shipped wildcard config can run on IPv4-only hosts.
+                # A port conflict or an explicit IPv6 address is still fatal.
+                _close_resources(tcp_servers[tcp_count:] + udp_servers[udp_count:])
+                del tcp_servers[tcp_count:]
+                del udp_servers[udp_count:]
+                logging.warning('IPv6 wildcard unavailable (%s); using IPv4 %s', error, ipv4)
+
+        a_config['server'] = ipv4
+        if not tcp_covered or not udp_covered:
+            logging.info('starting server at %s:%d', ipv4, int(port))
+        if not tcp_covered:
+            tcp_servers.append(tcprelay.TCPRelay(a_config, dns_resolver, False,
+                                                 stat_counter=stat_counter))
+        if not udp_covered:
+            udp_servers.append(udprelay.UDPRelay(a_config, dns_resolver, False,
+                                                 stat_counter=stat_counter))
+
+
 def main():
     shell.check_python()
-
     config = shell.get_config(False)
-
     shell.log_shadowsocks_version()
-
-    daemon.daemon_exec(config)
+    daemon_config = daemon.prepare_daemon(config)
 
     try:
         import resource
-        logging.info('current process RLIMIT_NOFILE resource: soft %d hard %d'  % resource.getrlimit(resource.RLIMIT_NOFILE))
+        logging.info('current process RLIMIT_NOFILE resource: soft %d hard %d',
+                     *resource.getrlimit(resource.RLIMIT_NOFILE))
     except ImportError:
         pass
 
-    if config['port_password']:
-        pass
-    else:
+    if not config['port_password']:
         config['port_password'] = {}
         server_port = config['server_port']
-        if type(server_port) == list:
-            for a_server_port in server_port:
-                config['port_password'][a_server_port] = config['password']
+        if isinstance(server_port, list):
+            for port in server_port:
+                config['port_password'][port] = config['password']
         else:
             config['port_password'][str(server_port)] = config['password']
 
@@ -62,153 +146,96 @@ def main():
         asyncdns.IPV6_CONNECTION_SUPPORT = False
 
     if config.get('manager_address', 0):
-        logging.info('entering manager mode')
-        manager.run(config)
+        manager_server = None
+        try:
+            # Bind every socket before the daemon's parent can report success.
+            # Manager creates its poller in run(), after the fork, so closing
+            # the parent's socket copies cannot unregister the child's fds.
+            manager_server = manager.Manager(config)
+            daemon.daemon_exec(daemon_config)
+            logging.info('entering manager mode')
+            manager_server.run()
+        except Exception as e:
+            shell.print_exception(e)
+            sys.exit(1)
+        finally:
+            if manager_server is not None:
+                manager_server.close()
         return
 
     tcp_servers = []
     udp_servers = []
-    dns_resolver = asyncdns.DNSResolver()
-    if int(config['workers']) > 1:
-        stat_counter_dict = None
-    else:
-        stat_counter_dict = {}
-    port_password = config['port_password']
-    config_password = config.get('password', 'm')
-    del config['port_password']
-    for port, password_obfs in port_password.items():
-        method = config["method"]
-        protocol = config.get("protocol", 'origin')
-        protocol_param = config.get("protocol_param", '')
-        obfs = config.get("obfs", 'plain')
-        obfs_param = config.get("obfs_param", '')
-        bind = config.get("out_bind", '')
-        bindv6 = config.get("out_bindv6", '')
-        if type(password_obfs) == list:
-            password = password_obfs[0]
-            obfs = common.to_str(password_obfs[1])
-            if len(password_obfs) > 2:
-                protocol = common.to_str(password_obfs[2])
-        elif type(password_obfs) == dict:
-            password = password_obfs.get('password', config_password)
-            method = common.to_str(password_obfs.get('method', method))
-            protocol = common.to_str(password_obfs.get('protocol', protocol))
-            protocol_param = common.to_str(password_obfs.get('protocol_param', protocol_param))
-            obfs = common.to_str(password_obfs.get('obfs', obfs))
-            obfs_param = common.to_str(password_obfs.get('obfs_param', obfs_param))
-            bind = password_obfs.get('out_bind', bind)
-            bindv6 = password_obfs.get('out_bindv6', bindv6)
-        else:
-            password = password_obfs
-        a_config = config.copy()
-        ipv6_ok = False
-        logging.info("server start with protocol[%s] password [%s] method [%s] obfs [%s] obfs_param [%s]" %
-                (protocol, password, method, obfs, obfs_param))
-        if 'server_ipv6' in a_config:
-            try:
-                if len(a_config['server_ipv6']) > 2 and a_config['server_ipv6'][0] == "[" and a_config['server_ipv6'][-1] == "]":
-                    a_config['server_ipv6'] = a_config['server_ipv6'][1:-1]
-                a_config['server_port'] = int(port)
-                a_config['password'] = password
-                a_config['method'] = method
-                a_config['protocol'] = protocol
-                a_config['protocol_param'] = protocol_param
-                a_config['obfs'] = obfs
-                a_config['obfs_param'] = obfs_param
-                a_config['out_bind'] = bind
-                a_config['out_bindv6'] = bindv6
-                a_config['server'] = a_config['server_ipv6']
-                logging.info("starting server at [%s]:%d" %
-                             (a_config['server'], int(port)))
-                tcp_servers.append(tcprelay.TCPRelay(a_config, dns_resolver, False, stat_counter=stat_counter_dict))
-                udp_servers.append(udprelay.UDPRelay(a_config, dns_resolver, False, stat_counter=stat_counter_dict))
-                if a_config['server_ipv6'] == b"::":
-                    ipv6_ok = True
-            except Exception as e:
-                shell.print_exception(e)
+    dns_resolver = None
+    try:
+        dns_resolver = asyncdns.DNSResolver()
+        # Every explicitly configured address/port requires both transports.
+        # An exception leaves all constructed relays in these lists for rollback.
+        _create_servers(config, dns_resolver, tcp_servers, udp_servers)
+        daemon.daemon_exec(daemon_config)
 
-        try:
-            a_config = config.copy()
-            a_config['server_port'] = int(port)
-            a_config['password'] = password
-            a_config['method'] = method
-            a_config['protocol'] = protocol
-            a_config['protocol_param'] = protocol_param
-            a_config['obfs'] = obfs
-            a_config['obfs_param'] = obfs_param
-            a_config['out_bind'] = bind
-            a_config['out_bindv6'] = bindv6
-            logging.info("starting server at %s:%d" %
-                         (a_config['server'], int(port)))
-            tcp_servers.append(tcprelay.TCPRelay(a_config, dns_resolver, False, stat_counter=stat_counter_dict))
-            udp_servers.append(udprelay.UDPRelay(a_config, dns_resolver, False, stat_counter=stat_counter_dict))
-        except Exception as e:
-            if not ipv6_ok:
-                shell.print_exception(e)
-
-    def run_server():
-        def child_handler(signum, _):
-            logging.warn('received SIGQUIT, doing graceful shutting down..')
-            list(map(lambda s: s.close(next_tick=True),
-                     tcp_servers + udp_servers))
-        signal.signal(getattr(signal, 'SIGQUIT', signal.SIGTERM),
-                      child_handler)
-
-        def int_handler(signum, _):
-            sys.exit(1)
-        signal.signal(signal.SIGINT, int_handler)
-
-        try:
+        def run_server():
             loop = eventloop.EventLoop()
             dns_resolver.add_to_loop(loop)
-            list(map(lambda s: s.add_to_loop(loop), tcp_servers + udp_servers))
+            for relay in tcp_servers + udp_servers:
+                relay.add_to_loop(loop)
+
+            def child_handler(signum, _):
+                logging.warning('received termination signal, shutting down..')
+                loop.stop()
+            signal.signal(getattr(signal, 'SIGQUIT', signal.SIGTERM), child_handler)
+            signal.signal(signal.SIGTERM, child_handler)
+
+            def int_handler(signum, _):
+                sys.exit(1)
+            signal.signal(signal.SIGINT, int_handler)
 
             daemon.set_user(config.get('user', None))
             loop.run()
-        except Exception as e:
-            shell.print_exception(e)
-            sys.exit(1)
 
-    if int(config['workers']) > 1:
-        if os.name == 'posix':
+        if int(config['workers']) > 1 and os.name == 'posix':
             children = []
             is_child = False
-            for i in range(0, int(config['workers'])):
-                r = os.fork()
-                if r == 0:
+            for unused in range(int(config['workers'])):
+                pid = os.fork()
+                if pid == 0:
                     logging.info('worker started')
                     is_child = True
                     run_server()
                     break
-                else:
-                    children.append(r)
+                children.append(pid)
             if not is_child:
                 def handler(signum, _):
                     for pid in children:
                         try:
                             os.kill(pid, signum)
                             os.waitpid(pid, 0)
-                        except OSError:  # child may already exited
+                        except OSError:
                             pass
-                    sys.exit()
+                    sys.exit(0)
                 signal.signal(signal.SIGTERM, handler)
                 signal.signal(signal.SIGQUIT, handler)
                 signal.signal(signal.SIGINT, handler)
 
-                # master
-                for a_tcp_server in tcp_servers:
-                    a_tcp_server.close()
-                for a_udp_server in udp_servers:
-                    a_udp_server.close()
-                dns_resolver.close()
-
+                # Children own copies of the sockets; close the master's copies.
+                _close_resources(tcp_servers + udp_servers + [dns_resolver])
+                tcp_servers[:] = []
+                udp_servers[:] = []
+                dns_resolver = None
+                failed = False
                 for child in children:
-                    os.waitpid(child, 0)
+                    unused, status = os.waitpid(child, 0)
+                    failed = failed or not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0
+                if failed:
+                    sys.exit(1)
         else:
-            logging.warn('worker is only available on Unix/Linux')
+            if int(config['workers']) > 1:
+                logging.warning('worker is only available on Unix/Linux')
             run_server()
-    else:
-        run_server()
+    except Exception as e:
+        shell.print_exception(e)
+        sys.exit(1)
+    finally:
+        _close_resources(tcp_servers + udp_servers + [dns_resolver])
 
 
 if __name__ == '__main__':

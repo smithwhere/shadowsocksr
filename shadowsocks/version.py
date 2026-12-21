@@ -15,6 +15,9 @@
 # License for the specific language governing permissions and limitations
 # under the License.
 
+VERSION = '3.4.0'
+
+
 def version():
-    return '3.4.0 2017-07-27'
+    return VERSION
 

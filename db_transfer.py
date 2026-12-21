@@ -9,9 +9,33 @@ import traceback
 from shadowsocks import common, shell, lru_cache, obfs
 from configloader import load_config, get_config
 import importloader
+import copy
+import configloader
+import json_store
+import threading
 
 switchrule = None
 db_instance = None
+_stop_requested = threading.Event()
+
+
+class _ConfigSnapshot(object):
+	pass
+
+
+def _snapshot_config(config):
+	if config is None:
+		raise ValueError('no valid API configuration was loaded')
+	snapshot = _ConfigSnapshot()
+	for name in dir(config):
+		if not name.startswith('__'):
+			value = getattr(config, name)
+			try:
+				value = copy.deepcopy(value)
+			except (TypeError, ValueError):
+				pass
+			setattr(snapshot, name, value)
+	return snapshot
 
 class TransferBase(object):
 	def __init__(self):
@@ -21,6 +45,7 @@ class TransferBase(object):
 		self.last_get_transfer = {} #上一次的实际流量
 		self.last_update_transfer = {} #上一次更新到的流量（小于等于实际流量）
 		self.force_update_transfer = set() #强制推入数据库的ID
+		self._removed_users = set() # removals confirmed by a successful user snapshot
 		self.port_uid_table = {} #端口到uid的映射（仅v3以上有用）
 		self.onlineuser_cache = lru_cache.LRUCache(timeout=60*30) #用户在线状态记录
 		self.pull_ok = False #记录是否已经拉出过数据
@@ -32,50 +57,100 @@ class TransferBase(object):
 	def push_db_all_user(self):
 		if self.pull_ok is False:
 			return
-		#更新用户流量到数据库
-		last_transfer = self.last_update_transfer
-		curr_transfer = ServerPool.get_instance().get_servers_transfer()
-		#上次和本次的增量
-		dt_transfer = {}
-		for id in self.force_update_transfer: #此表中的用户统计上次未计入的流量
-			if id in self.last_get_transfer and id in last_transfer:
-				dt_transfer[id] = [self.last_get_transfer[id][0] - last_transfer[id][0], self.last_get_transfer[id][1] - last_transfer[id][1]]
-
-		for id in curr_transfer.keys():
-			if id in self.force_update_transfer or id in self.mu_ports:
+		pool = ServerPool.get_instance()
+		current = pool.get_servers_transfer()
+		if hasattr(pool, 'get_force_transfer_users'):
+			self.force_update_transfer.update(pool.get_force_transfer_users())
+		self.force_update_transfer.difference_update(self._removed_users)
+		if hasattr(pool, 'acknowledge_transfer_users'):
+			pool.acknowledge_transfer_users(self._removed_users)
+		deltas = {}
+		users = set(current)
+		users.update(self.force_update_transfer)
+		for user in users:
+			if user in self._removed_users:
 				continue
-			#算出与上次记录的流量差值，保存于dt_transfer表
-			if id in last_transfer:
-				if curr_transfer[id][0] + curr_transfer[id][1] - last_transfer[id][0] - last_transfer[id][1] <= 0:
-					continue
-				dt_transfer[id] = [curr_transfer[id][0] - last_transfer[id][0],
-								curr_transfer[id][1] - last_transfer[id][1]]
-			else:
-				if curr_transfer[id][0] + curr_transfer[id][1] <= 0:
-					continue
-				dt_transfer[id] = [curr_transfer[id][0], curr_transfer[id][1]]
-
-			#有流量的，先记录在线状态
-			if id in self.last_get_transfer:
-				if curr_transfer[id][0] + curr_transfer[id][1] > self.last_get_transfer[id][0] + self.last_get_transfer[id][1]:
-					self.onlineuser_cache[id] = curr_transfer[id][0] + curr_transfer[id][1]
-			else:
-				self.onlineuser_cache[id] = curr_transfer[id][0] + curr_transfer[id][1]
-
+			previous = self.last_get_transfer.get(user, [0, 0])
+			sample = list(current.get(user, previous))
+			if sum(sample) > sum(previous):
+				self.onlineuser_cache[user] = sum(sample)
+			# Pool totals include live, retiring and retired sources, so this
+			# baseline never changes meaning when an individual listener resets.
+			self.last_get_transfer[user] = sample
+			last = self.last_update_transfer.get(user, [0, 0])
+			delta = [max(0, sample[0] - last[0]), max(0, sample[1] - last[1])]
+			if sum(delta) > 0:
+				deltas[user] = delta
+			elif user in self.force_update_transfer:
+				self._acknowledge_forced_user(user, current)
 		self.onlineuser_cache.sweep()
+		updated = self.update_all_user(deltas)
+		for user, delta in updated.items():
+			last = self.last_update_transfer.get(user, [0, 0])
+			self.last_update_transfer[user] = [last[0] + delta[0], last[1] + delta[1]]
+			if (user in self.force_update_transfer and
+				self.last_update_transfer[user] == self.last_get_transfer[user]):
+				self._acknowledge_forced_user(user, current)
 
-		update_transfer = self.update_all_user(dt_transfer) #返回有更新的表
-		for id in update_transfer.keys(): #其增量加在此表
-			if id not in self.force_update_transfer: #但排除在force_update_transfer内的
-				last = self.last_update_transfer.get(id, [0,0])
-				self.last_update_transfer[id] = [last[0] + update_transfer[id][0], last[1] + update_transfer[id][1]]
-		self.last_get_transfer = curr_transfer
-		for id in self.force_update_transfer:
-			if id in self.last_update_transfer:
-				del self.last_update_transfer[id]
-			if id in self.last_get_transfer:
-				del self.last_get_transfer[id]
-		self.force_update_transfer = set()
+	def _acknowledge_forced_user(self, user, current):
+		self.force_update_transfer.discard(user)
+		pool = ServerPool.get_instance()
+		if hasattr(pool, 'acknowledge_transfer_users'):
+			pool.acknowledge_transfer_users((user,))
+		if user not in current:
+			self.last_get_transfer.pop(user, None)
+			self.last_update_transfer.pop(user, None)
+
+	def queue_port_transfer(self, port, current=None):
+		"""Force the users of a closing source, including shared listeners."""
+		pool = ServerPool.get_instance()
+		if current is None:
+			current = pool.get_servers_transfer() if hasattr(pool, 'get_servers_transfer') else {}
+		if hasattr(pool, 'get_server_users_transfer'):
+			users = pool.get_server_users_transfer(port).keys()
+		else:
+			users = (port,) if port not in self.mu_ports else ()
+		for user in users:
+			if user in self._removed_users:
+				continue
+			if user in current:
+				self.last_get_transfer[user] = list(current[user])
+			if user in self.last_get_transfer:
+				self.force_update_transfer.add(user)
+
+	def flush_all_user(self):
+		current = ServerPool.get_instance().get_servers_transfer()
+		self.force_update_transfer.update(set(current).difference(self._removed_users))
+		self.push_db_all_user()
+		if self.force_update_transfer:
+			raise RuntimeError('final traffic flush failed; uncommitted counters retained for users %s' %
+				sorted(self.force_update_transfer))
+
+	def forget_user(self, user):
+		"""Discard billing only after a successful snapshot confirms deletion."""
+		self._removed_users.add(user)
+		self.force_update_transfer.discard(user)
+		self.last_get_transfer.pop(user, None)
+		self.last_update_transfer.pop(user, None)
+		pool = ServerPool.get_instance()
+		if hasattr(pool, 'exclude_retiring_user'):
+			pool.exclude_retiring_user(user)
+		if hasattr(pool, 'acknowledge_transfer_users'):
+			pool.acknowledge_transfer_users((user,))
+
+	def restore_user(self, user):
+		if user in self._removed_users:
+			# Old retiring sources were frozen for this ID at confirmed deletion.
+			# A reused ID starts after those totals, including across late closes.
+			pool = ServerPool.get_instance()
+			if hasattr(pool, 'exclude_retiring_user'):
+				# Shared listeners may have retired after the user row was removed.
+				pool.exclude_retiring_user(user)
+			current = pool.get_servers_transfer() if hasattr(pool, 'get_servers_transfer') else {}
+			baseline = list(current.get(user, [0, 0]))
+			self.last_get_transfer[user] = baseline
+			self.last_update_transfer[user] = list(baseline)
+			self._removed_users.discard(user)
 
 	def del_server_out_of_bound_safe(self, last_rows, rows):
 		#停止超流量的服务
@@ -96,6 +171,7 @@ class TransferBase(object):
 				allow = False
 
 			port = row['port']
+			self.restore_user(port)
 			passwd = common.to_bytes(row['passwd'])
 			if hasattr(passwd, 'encode'):
 				passwd = passwd.encode('utf-8')
@@ -105,7 +181,8 @@ class TransferBase(object):
 
 			read_config_keys = ['method', 'obfs', 'obfs_param', 'protocol', 'protocol_param', 'forbidden_ip', 'forbidden_port', 'speed_limit_per_con', 'speed_limit_per_user']
 			for name in read_config_keys:
-				if name in row and row[name]:
+				if name in row and (row[name] or (
+					name in ('speed_limit_per_con', 'speed_limit_per_user') and row[name] == 0)):
 					cfg[name] = row[name]
 
 			merge_config_keys = ['password'] + read_config_keys
@@ -149,8 +226,8 @@ class TransferBase(object):
 				if ServerPool.get_instance().server_is_run(port) > 0:
 					if cfgchange:
 						logging.info('db stop server at port [%s] reason: config changed: %s' % (port, cfg))
+						self.queue_port_transfer(port)
 						ServerPool.get_instance().cb_del_server(port)
-						self.force_update_transfer.add(port)
 						new_servers[port] = (passwd, cfg)
 				else:
 					self.new_server(port, passwd, cfg)
@@ -158,13 +235,13 @@ class TransferBase(object):
 				if ServerPool.get_instance().server_is_run(port) > 0:
 					if config['additional_ports_only'] or not allow:
 						logging.info('db stop server at port [%s]' % (port,))
+						self.queue_port_transfer(port)
 						ServerPool.get_instance().cb_del_server(port)
-						self.force_update_transfer.add(port)
 					else:
 						if cfgchange:
 							logging.info('db stop server at port [%s] reason: config changed: %s' % (port, cfg))
+							self.queue_port_transfer(port)
 							ServerPool.get_instance().cb_del_server(port)
-							self.force_update_transfer.add(port)
 							new_servers[port] = (passwd, cfg)
 
 				elif not config['additional_ports_only'] and allow and port > 0 and port < 65536 and ServerPool.get_instance().server_run_status(port) is False:
@@ -176,7 +253,7 @@ class TransferBase(object):
 			else:
 				logging.info('db stop server at port [%s] reason: port not exist' % (row['port']))
 				ServerPool.get_instance().cb_del_server(row['port'])
-				self.clear_cache(row['port'])
+				self.forget_user(row['port'])
 				if row['port'] in self.port_uid_table:
 					del self.port_uid_table[row['port']]
 
@@ -194,7 +271,9 @@ class TransferBase(object):
 		self.mu_ports = mu_servers
 
 	def clear_cache(self, port):
-		if port in self.force_update_transfer: del self.force_update_transfer[port]
+		# A removed/reconfigured port may still have a failed final write.
+		if port in self.force_update_transfer:
+			return
 		if port in self.last_get_transfer: del self.last_get_transfer[port]
 		if port in self.last_update_transfer: del self.last_update_transfer[port]
 
@@ -203,7 +282,10 @@ class TransferBase(object):
 		method = cfg.get('method', ServerPool.get_instance().config.get('method', 'None'))
 		obfs = cfg.get('obfs', ServerPool.get_instance().config.get('obfs', 'plain'))
 		logging.info('db start server at port [%s] pass [%s] protocol [%s] method [%s] obfs [%s]' % (port, passwd, protocol, method, obfs))
-		ServerPool.get_instance().new_server(port, cfg)
+		started = ServerPool.get_instance().new_server(port, cfg)
+		if not started:
+			logging.error('could not start complete listeners for port %s; will retry', port)
+		return started
 
 	def cmp(self, val1, val2):
 		if type(val1) is bytes:
@@ -214,43 +296,64 @@ class TransferBase(object):
 
 	@staticmethod
 	def del_servers():
-		for port in [v for v in ServerPool.get_instance().tcp_servers_pool.keys()]:
-			if ServerPool.get_instance().server_is_run(port) > 0:
-				ServerPool.get_instance().cb_del_server(port)
-		for port in [v for v in ServerPool.get_instance().tcp_ipv6_servers_pool.keys()]:
-			if ServerPool.get_instance().server_is_run(port) > 0:
-				ServerPool.get_instance().cb_del_server(port)
+		pool = ServerPool.get_instance()
+		ports = set()
+		for name in ('tcp_servers_pool', 'tcp_ipv6_servers_pool', 'udp_servers_pool', 'udp_ipv6_servers_pool'):
+			ports.update(getattr(pool, name, {}).keys())
+		for port in ports:
+			pool.cb_del_server(port, next_tick=False)
+		if hasattr(pool, 'close_retiring_servers'):
+			pool.close_retiring_servers()
 
 	@staticmethod
 	def thread_db(obj):
 		import socket
-		import time
 		global db_instance
-		timeout = 60
-		socket.setdefaulttimeout(timeout)
-		last_rows = []
-		db_instance = obj()
-		ServerPool.get_instance()
-		shell.log_shadowsocks_version()
-
+		pool = None
+		instance = None
 		try:
-			import resource
-			logging.info('current process RLIMIT_NOFILE resource: soft %d hard %d'  % resource.getrlimit(resource.RLIMIT_NOFILE))
-		except:
-			pass
+			socket.setdefaulttimeout(60)
+			last_rows = []
+			last_config = _snapshot_config(get_config())
+			interval = float(last_config.UPDATE_TIME)
+			instance = obj()
+			db_instance = instance
+			pool = ServerPool.get_instance()
+			shell.log_shadowsocks_version()
+			try:
+				import resource
+				logging.info('current process RLIMIT_NOFILE resource: soft %d hard %d' % resource.getrlimit(resource.RLIMIT_NOFILE))
+			except (ImportError, ValueError, OSError):
+				pass
 
-		try:
-			while True:
-				load_config()
-				db_instance.load_cfg()
+			while not _stop_requested.is_set():
+				previous_db_config = copy.deepcopy(getattr(instance, 'cfg', None))
 				try:
-					db_instance.push_db_all_user()
-					rows = db_instance.pull_db_all_user()
+					load_config()
+					candidate = _snapshot_config(get_config())
+					new_interval = float(candidate.UPDATE_TIME)
+					if not (0 <= new_interval < float('inf')):
+						raise ValueError('UPDATE_TIME must be a finite non-negative number')
+					instance.load_cfg()
+					last_config, interval = candidate, new_interval
+				except (Exception, SystemExit):
+					# Reload may mutate a module in place before failing. Restore a
+					# detached snapshot rather than retaining the same module object.
+					configloader.g_config = last_config
+					if previous_db_config is not None:
+						instance.cfg = previous_db_config
+					logging.exception('configuration reload failed; keeping the last valid configuration')
+
+				try:
+					instance.push_db_all_user()
+					rows = instance.pull_db_all_user()
+					if rows is None:
+						raise ValueError('user reload returned no valid snapshot')
+					instance.pull_ok = True
 					if rows:
-						db_instance.pull_ok = True
 						config = shell.get_config(False)
 						for port in config['additional_ports']:
-							val = config['additional_ports'][port]
+							val = config['additional_ports'][port].copy()
 							val['port'] = int(port)
 							val['enable'] = 1
 							val['transfer_enable'] = 1024 ** 7
@@ -259,24 +362,49 @@ class TransferBase(object):
 							if "password" in val:
 								val["passwd"] = val["password"]
 							rows.append(val)
-					db_instance.del_server_out_of_bound_safe(last_rows, rows)
+					instance.del_server_out_of_bound_safe(last_rows, rows)
 					last_rows = rows
-				except Exception as e:
-					trace = traceback.format_exc()
-					logging.error(trace)
-					#logging.warn('db thread except:%s' % e)
-				if db_instance.event.wait(get_config().UPDATE_TIME) or not ServerPool.get_instance().thread.is_alive():
+				except (Exception, SystemExit):
+					logging.exception('user synchronization failed; keeping existing listeners')
+				if not pool.thread.is_alive():
+					raise RuntimeError('relay event loop stopped unexpectedly: %s' % getattr(pool.thread, 'error', None))
+				if instance.event.wait(interval):
 					break
-		except KeyboardInterrupt as e:
+		except KeyboardInterrupt:
 			pass
-		db_instance.del_servers()
-		ServerPool.get_instance().stop()
-		db_instance = None
+		finally:
+			cleanup_error = None
+			# Quiesce forwarding first so the final traffic snapshot is stable.
+			if pool is not None:
+				try:
+					pool.stop()
+				except Exception as e:
+					logging.exception('relay event loop shutdown failed')
+					cleanup_error = e
+			if instance is not None:
+				try:
+					if pool is not None:
+						instance.del_servers()
+				except Exception as e:
+					logging.exception('listener cleanup failed')
+					cleanup_error = e
+				try:
+					if pool is not None:
+						instance.flush_all_user()
+				except Exception as e:
+					logging.exception('final traffic flush failed')
+					cleanup_error = e
+			if instance is None or not getattr(instance, 'force_update_transfer', None):
+				db_instance = None
+			_stop_requested.clear()
+			if cleanup_error is not None:
+				raise cleanup_error
 
 	@staticmethod
 	def thread_db_stop():
-		global db_instance
-		db_instance.event.set()
+		_stop_requested.set()
+		if db_instance is not None:
+			db_instance.event.set()
 
 class DbTransfer(TransferBase):
 	def __init__(self):
@@ -299,12 +427,13 @@ class DbTransfer(TransferBase):
 	def load_cfg(self):
 		import json
 		config_path = get_config().MYSQL_CONFIG
-		cfg = None
-		with open(config_path, 'rb+') as f:
+		with open(config_path, 'rb') as f:
 			cfg = json.loads(f.read().decode('utf8'))
-
-		if cfg:
-			self.cfg.update(cfg)
+		if not isinstance(cfg, dict):
+			raise ValueError('MySQL configuration must contain a JSON object')
+		candidate = self.cfg.copy()
+		candidate.update(cfg)
+		self.cfg = candidate
 
 	def update_all_user(self, dt_transfer):
 		import cymysql
@@ -429,139 +558,130 @@ class Dbv3Transfer(DbTransfer):
 
 	def update_all_user(self, dt_transfer):
 		import cymysql
-		update_transfer = {}
-
-		query_head = 'UPDATE user'
+		selected = {}
 		query_sub_when = ''
 		query_sub_when2 = ''
-		query_sub_in = None
-		last_time = time.time()
-
-		alive_user_count = len(self.onlineuser_cache)
-		bandwidth_thistime = 0
-
-		if self.cfg["ssl_enable"] == 1:
-			conn = cymysql.connect(host=self.cfg["host"], port=self.cfg["port"],
-					user=self.cfg["user"], passwd=self.cfg["password"],
-					db=self.cfg["db"], charset='utf8',
-					ssl={'ca':self.cfg["ssl_ca"],'cert':self.cfg["ssl_cert"],'key':self.cfg["ssl_key"]})
-		else:
-			conn = cymysql.connect(host=self.cfg["host"], port=self.cfg["port"],
-					user=self.cfg["user"], passwd=self.cfg["password"],
-					db=self.cfg["db"], charset='utf8')
-		conn.autocommit(True)
-
-		for id in dt_transfer.keys():
+		ports = []
+		for id in dt_transfer:
 			transfer = dt_transfer[id]
-			bandwidth_thistime = bandwidth_thistime + transfer[0] + transfer[1]
-
 			update_trs = 1024 * (2048 - self.user_pass.get(id, 0) * 64)
-			if transfer[0] + transfer[1] < update_trs:
+			if sum(transfer) < update_trs and id not in self.force_update_transfer:
 				self.user_pass[id] = self.user_pass.get(id, 0) + 1
 				continue
-			if id in self.user_pass:
-				del self.user_pass[id]
-
 			query_sub_when += ' WHEN %s THEN u+%s' % (id, int(transfer[0] * self.cfg["transfer_mul"]))
 			query_sub_when2 += ' WHEN %s THEN d+%s' % (id, int(transfer[1] * self.cfg["transfer_mul"]))
-			update_transfer[id] = transfer
+			selected[id] = list(transfer)
+			ports.append(str(id))
 
-			if self.update_node_state:
-				cur = conn.cursor()
+		if not selected and not self.update_node_state:
+			return {}
+		options = dict(host=self.cfg["host"], port=self.cfg["port"],
+			user=self.cfg["user"], passwd=self.cfg["password"],
+			db=self.cfg["db"], charset='utf8')
+		if self.cfg["ssl_enable"] == 1:
+			options['ssl'] = {'ca': self.cfg["ssl_ca"], 'cert': self.cfg["ssl_cert"], 'key': self.cfg["ssl_key"]}
+		conn = cymysql.connect(**options)
+		update_transfer = {}
+		try:
+			if selected:
+				cur = None
 				try:
-					if id in self.port_uid_table:
-						cur.execute("INSERT INTO `user_traffic_log` (`id`, `user_id`, `u`, `d`, `node_id`, `rate`, `traffic`, `log_time`) VALUES (NULL, '" + \
-							str(self.port_uid_table[id]) + "', '" + str(transfer[0]) + "', '" + str(transfer[1]) + "', '" + \
-							str(self.cfg["node_id"]) + "', '" + str(self.cfg["transfer_mul"]) + "', '" + \
-							self.traffic_format((transfer[0] + transfer[1]) * self.cfg["transfer_mul"]) + "', unix_timestamp()); ")
-				except:
-					logging.warn('no `user_traffic_log` in db')
-				cur.close()
-
-			if query_sub_in is not None:
-				query_sub_in += ',%s' % id
-			else:
-				query_sub_in = '%s' % id
-
-		if query_sub_when != '':
-			query_sql = query_head + ' SET u = CASE port' + query_sub_when + \
-						' END, d = CASE port' + query_sub_when2 + \
-						' END, t = ' + str(int(last_time)) + \
-						' WHERE port IN (%s)' % query_sub_in
-			cur = conn.cursor()
-			try:
-				cur.execute(query_sql)
-			except Exception as e:
-				logging.error(e)
-			cur.close()
-
-		if self.update_node_state:
-			try:
-				cur = conn.cursor()
-				try:
-					cur.execute("INSERT INTO `ss_node_online_log` (`id`, `node_id`, `online_user`, `log_time`) VALUES (NULL, '" + \
-						str(self.cfg["node_id"]) + "', '" + str(alive_user_count) + "', unix_timestamp()); ")
+					conn.autocommit(False)
+					cur = conn.cursor()
+					query = ('UPDATE user SET u = CASE port' + query_sub_when +
+						' END, d = CASE port' + query_sub_when2 +
+						' END, t = ' + str(int(time.time())) +
+						' WHERE port IN (%s)' % ','.join(ports))
+					cur.execute(query)
+					conn.commit()
+					# The billing baseline must only acknowledge committed traffic.
+					update_transfer = selected
+					for id in selected:
+						self.user_pass.pop(id, None)
 				except Exception as e:
-					logging.error(e)
-				cur.close()
+					logging.error('traffic update failed: %s', e)
+					try:
+						conn.rollback()
+					except Exception as rollback_error:
+						logging.error('traffic rollback failed: %s', rollback_error)
+				finally:
+					self._close_db_object(cur)
 
-				cur = conn.cursor()
+			# Optional panel telemetry is best effort. A telemetry failure after
+			# commit must never cause already billed traffic to be sent again.
+			if self.update_node_state and (not selected or update_transfer):
 				try:
-					cur.execute("INSERT INTO `" + self.ss_node_info_name + "` (`id`, `node_id`, `uptime`, `load`, `log_time`) VALUES (NULL, '" + \
-						str(self.cfg["node_id"]) + "', '" + str(self.uptime()) + "', '" + \
-						str(self.load()) + "', unix_timestamp()); ")
+					conn.autocommit(True)
+					for id in update_transfer:
+						if id in self.port_uid_table:
+							transfer = update_transfer[id]
+							self._write_node_stat(conn,
+								"INSERT INTO `user_traffic_log` (`id`, `user_id`, `u`, `d`, `node_id`, `rate`, `traffic`, `log_time`) VALUES (NULL, '%s', '%s', '%s', '%s', '%s', '%s', unix_timestamp()); " %
+								(self.port_uid_table[id], transfer[0], transfer[1], self.cfg["node_id"], self.cfg["transfer_mul"], self.traffic_format(sum(transfer) * self.cfg["transfer_mul"])))
+					self._write_node_stat(conn,
+						"INSERT INTO `ss_node_online_log` (`id`, `node_id`, `online_user`, `log_time`) VALUES (NULL, '%s', '%s', unix_timestamp()); " %
+						(self.cfg["node_id"], len(self.onlineuser_cache)))
+					self._write_node_stat(conn,
+						"INSERT INTO `%s` (`id`, `node_id`, `uptime`, `load`, `log_time`) VALUES (NULL, '%s', '%s', '%s', unix_timestamp()); " %
+						(self.ss_node_info_name, self.cfg["node_id"], self.uptime(), self.load()))
 				except Exception as e:
-					logging.error(e)
-				cur.close()
-			except:
-				logging.warn('no `ss_node_online_log` or `" + self.ss_node_info_name + "` in db')
-
-		conn.close()
+					logging.warning('node statistics update failed: %s', e)
+		finally:
+			self._close_db_object(conn)
 		return update_transfer
+
+	@staticmethod
+	def _close_db_object(obj):
+		if obj is not None:
+			try:
+				obj.close()
+			except Exception as e:
+				logging.warning('database cleanup failed: %s', e)
+
+	def _write_node_stat(self, conn, query):
+		cur = None
+		try:
+			cur = conn.cursor()
+			cur.execute(query)
+		except Exception as e:
+			logging.warning('node statistics update failed: %s', e)
+		finally:
+			self._close_db_object(cur)
 
 	def pull_db_users(self, conn):
 		try:
 			switchrule = importloader.load('switchrule')
 			keys = switchrule.getKeys(self.key_list)
-		except Exception as e:
+		except Exception:
 			keys = self.key_list
 
-		cur = conn.cursor()
-
+		rate = None
 		if self.update_node_state:
-			node_info_keys = ['traffic_rate']
+			cur = conn.cursor()
 			try:
-				cur.execute("SELECT " + ','.join(node_info_keys) +" FROM ss_node where `id`='" + str(self.cfg["node_id"]) + "'")
+				cur.execute("SELECT traffic_rate FROM ss_node where `id`='" + str(self.cfg["node_id"]) + "'")
 				nodeinfo = cur.fetchone()
-			except Exception as e:
-				logging.error(e)
-				nodeinfo = None
-
-			if nodeinfo == None:
-				rows = []
-				cur.close()
-				conn.commit()
-				logging.warn('None result when select node info from ss_node in db, maybe you set the incorrect node id')
-				return rows
-			cur.close()
-
-			node_info_dict = {}
-			for column in range(len(nodeinfo)):
-				node_info_dict[node_info_keys[column]] = nodeinfo[column]
-			self.cfg['transfer_mul'] = float(node_info_dict['traffic_rate'])
+				if nodeinfo is None:
+					raise ValueError('configured node was not found in ss_node')
+				rate = float(nodeinfo[0])
+			finally:
+				self._close_db_object(cur)
 
 		cur = conn.cursor()
 		try:
-			rows = []
 			cur.execute("SELECT " + ','.join(keys) + " FROM user")
-			for r in cur.fetchall():
-				d = {}
+			rows = []
+			for record in cur.fetchall():
+				row = {}
 				for column in range(len(keys)):
-					d[keys[column]] = r[column]
-				rows.append(d)
-		except Exception as e:
-			logging.error(e)
-		cur.close()
+					row[keys[column]] = record[column]
+				rows.append(row)
+		finally:
+			self._close_db_object(cur)
+		# Only a completely fetched snapshot is allowed to change active state.
+		# An actual empty result remains [], while query/fetch failures propagate.
+		if rate is not None:
+			self.cfg['transfer_mul'] = rate
 		return rows
 
 	def load(self):
@@ -585,45 +705,34 @@ class MuJsonTransfer(TransferBase):
 		super(MuJsonTransfer, self).__init__()
 
 	def update_all_user(self, dt_transfer):
-		import json
-		rows = None
-
+		if not dt_transfer:
+			return {}
+		updated = {}
 		config_path = get_config().MUDB_FILE
-		with open(config_path, 'rb+') as f:
-			rows = json.loads(f.read().decode('utf8'))
+		with json_store.transaction(config_path) as rows:
 			for row in rows:
 				if "port" in row:
 					port = row["port"]
 					if port in dt_transfer:
 						row["u"] += dt_transfer[port][0]
 						row["d"] += dt_transfer[port][1]
-
-		if rows:
-			output = json.dumps(rows, sort_keys=True, indent=4, separators=(',', ': '))
-			with open(config_path, 'r+') as f:
-				f.write(output)
-				f.truncate()
-
-		return dt_transfer
+						updated[port] = list(dt_transfer[port])
+		return updated
 
 	def pull_db_all_user(self):
-		import json
-		rows = None
-
 		config_path = get_config().MUDB_FILE
-		with open(config_path, 'rb+') as f:
-			rows = json.loads(f.read().decode('utf8'))
-			for row in rows:
-				try:
-					if 'forbidden_ip' in row:
-						row['forbidden_ip'] = common.IPNetwork(row['forbidden_ip'])
-				except Exception as e:
-					logging.error(e)
-				try:
-					if 'forbidden_port' in row:
-						row['forbidden_port'] = common.PortRange(row['forbidden_port'])
-				except Exception as e:
-					logging.error(e)
+		rows = json_store.read_json(config_path)
+		for row in rows:
+			try:
+				if 'forbidden_ip' in row:
+					row['forbidden_ip'] = common.IPNetwork(row['forbidden_ip'])
+			except Exception as e:
+				logging.error(e)
+			try:
+				if 'forbidden_port' in row:
+					row['forbidden_port'] = common.PortRange(row['forbidden_port'])
+			except Exception as e:
+				logging.error(e)
 
 		if not rows:
 			logging.warn('no user in json file')

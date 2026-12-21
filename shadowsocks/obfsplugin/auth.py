@@ -545,11 +545,11 @@ class auth_aes128_sha1(auth_base):
         uid = os.urandom(4)
         if b':' in to_bytes(self.server_info.protocol_param):
             try:
-                items = to_bytes(self.server_info.protocol_param).split(b':')
-                self.user_key = self.hashfunc(items[1]).digest()
+                items = to_bytes(self.server_info.protocol_param).split(b':', 1)
                 uid = struct.pack('<I', int(items[0]))
-            except:
-                pass
+            except (ValueError, TypeError, struct.error):
+                raise ValueError('invalid protocol_param user ID')
+            self.user_key = self.hashfunc(items[1]).digest()
         if self.user_key is None:
             self.user_key = self.server_info.key
         encryptor = encrypt.Encryptor(to_bytes(base64.b64encode(self.user_key)) + self.salt, 'aes-128-cbc', b'\x00' * 16)
@@ -750,11 +750,11 @@ class auth_aes128_sha1(auth_base):
         if self.user_key is None:
             if b':' in to_bytes(self.server_info.protocol_param):
                 try:
-                    items = to_bytes(self.server_info.protocol_param).split(':')
-                    self.user_key = self.hashfunc(items[1]).digest()
+                    items = to_bytes(self.server_info.protocol_param).split(b':', 1)
                     self.user_id = struct.pack('<I', int(items[0]))
-                except:
-                    pass
+                except (ValueError, TypeError, struct.error):
+                    raise ValueError('invalid protocol_param user ID')
+                self.user_key = self.hashfunc(items[1]).digest()
             if self.user_key is None:
                 self.user_id = os.urandom(4)
                 self.user_key = self.server_info.key
