@@ -17,8 +17,9 @@
 from __future__ import absolute_import, division, print_function, \
     with_statement
 
-import os
+import errno
 import logging
+import os
 
 
 def find_library_nt(name):
@@ -57,7 +58,13 @@ def find_library(possible_lib_names, search_symbol, library_name):
         if os.name == "nt":
             paths.extend(find_library_nt(name))
         else:
-            path = ctypes.util.find_library(name)
+            try:
+                path = ctypes.util.find_library(name)
+            except (IOError, OSError) as exc:
+                # Older ctypes may try to open a missing linker candidate.
+                if exc.errno != errno.ENOENT:
+                    raise
+                continue
             if path:
                 paths.append(path)
 

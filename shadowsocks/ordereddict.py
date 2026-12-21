@@ -1,4 +1,7 @@
-import collections
+try:
+    from collections.abc import MutableMapping
+except ImportError:  # Python 2
+    from collections import MutableMapping
 
 ################################################################################
 ### OrderedDict
@@ -109,7 +112,7 @@ class OrderedDict(dict):
         for k in self:
             yield (k, self[k])
 
-    update = collections.MutableMapping.update
+    update = MutableMapping.update
 
     __update = update # let subclasses override update without breaking __init__
 

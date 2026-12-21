@@ -1,21 +1,19 @@
 ﻿#!/usr/bin/python
 # -*- coding: UTF-8 -*-
 
+try:
+	from importlib import reload
+except ImportError:  # Python 2 and 3.3
+	from imp import reload
+
+
 def load(name):
 	try:
-		obj = __import__(name)
-		reload(obj)
-		return obj
-	except:
-		pass
+		return reload(__import__(name))
+	except Exception:
+		# Let loads() try the next configuration module.
+		return None
 
-	try:
-		import importlib
-		obj = importlib.__import__(name)
-		importlib.reload(obj)
-		return obj
-	except:
-		pass
 
 def loads(namelist):
 	for name in namelist:

@@ -18,9 +18,13 @@
 from __future__ import absolute_import, division, print_function, \
     with_statement
 
-import collections
 import logging
 import time
+
+try:
+    from collections.abc import MutableMapping
+except ImportError:  # Python 2
+    from collections import MutableMapping
 
 if __name__ == '__main__':
     import os, sys, inspect
@@ -29,7 +33,7 @@ if __name__ == '__main__':
 
 try:
     from collections import OrderedDict
-except:
+except ImportError:  # Python 2.6
     from shadowsocks.ordereddict import OrderedDict
 
 # this LRUCache is optimized for concurrency, not QPS
@@ -41,7 +45,7 @@ except:
 
 SWEEP_MAX_ITEMS = 1024
 
-class LRUCache(collections.MutableMapping):
+class LRUCache(MutableMapping):
     """This class is not thread safe"""
 
     def __init__(self, timeout=60, close_callback=None, *args, **kwargs):
