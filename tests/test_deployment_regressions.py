@@ -67,6 +67,24 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(config['port_password']['8389']['password'],
                              b'other\\pass')
 
+    def test_json_network_lists_are_accepted_as_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            path.write_text(json.dumps({
+                'server': '127.0.0.1',
+                'password': 'test-password',
+                'method': 'aes-256-cfb',
+                'forbidden_ip': '10.0.0.0/8,192.168.0.0/16',
+                'ignore_bind': '127.0.0.0/8,::1/128'
+            }), encoding='utf-8')
+            with mock.patch.object(sys, 'argv', ['ssserver', '-c', str(path)]), \
+                    mock.patch.object(shell.encrypt, 'try_cipher'):
+                config = shell.get_config(False)
+            self.assertIn('10.0.0.1', config['forbidden_ip'])
+            self.assertIn('192.168.1.1', config['forbidden_ip'])
+            self.assertIn('127.0.0.1', config['ignore_bind'])
+            self.assertIn('::1', config['ignore_bind'])
+
     @unittest.skipUnless(os.name == 'posix', 'Unix daemon controls')
     def test_daemon_accepts_control_values_from_json(self):
         config = shell.parse_json_in_str(

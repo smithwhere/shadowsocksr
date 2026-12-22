@@ -43,6 +43,28 @@ class UDPReadinessTest(unittest.TestCase):
             self.upstream, 10, eventloop.POLL_IN))
         self.assertEqual(report.call_count, 2)
 
+    def test_eagain_server_socket_send_is_retried_on_writable_event(self):
+        relay = udprelay.UDPRelay.__new__(udprelay.UDPRelay)
+        relay._server_socket = Mock()
+        relay._server_socket.sendto.side_effect = [
+            BlockingIOError(errno.EAGAIN, 'full'), None]
+        relay._data_to_write_to_server_socket = []
+        relay._pending_server_socket_bytes = 0
+        relay._eventloop = Mock()
+        relay._closed = False
+        relay._sockets = set()
+        relay._config = {'verbose': False}
+        address = ('127.0.0.1', 1080)
+
+        self.assertFalse(relay.write_to_server_socket(b'payload', address))
+        self.assertEqual(len(relay._data_to_write_to_server_socket), 1)
+
+        self.assertTrue(relay.handle_event(
+            relay._server_socket, 0, eventloop.POLL_OUT))
+        self.assertEqual(relay._data_to_write_to_server_socket, [])
+        self.assertEqual(relay._server_socket.sendto.call_args_list[1].args,
+                         (b'payload', address))
+
 
 class TCPReadSizeTest(unittest.TestCase):
     def make_handler(self, local=False, active=True, **options):

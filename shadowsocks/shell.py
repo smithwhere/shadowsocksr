@@ -264,7 +264,8 @@ def get_config(is_local):
         config['server'] = to_str(config.get('server', '0.0.0.0'))
         try:
             config['forbidden_ip'] = \
-                IPNetwork(config.get('forbidden_ip', '127.0.0.0/8,::1/128'))
+                IPNetwork(to_str(config.get('forbidden_ip',
+                                           '127.0.0.0/8,::1/128')))
         except Exception as e:
             logging.error(e)
             sys.exit(2)
@@ -275,7 +276,8 @@ def get_config(is_local):
             sys.exit(2)
         try:
             config['ignore_bind'] = \
-                IPNetwork(config.get('ignore_bind', '127.0.0.0/8,::1/128,10.0.0.0/8,192.168.0.0/16'))
+                IPNetwork(to_str(config.get('ignore_bind',
+                                           '127.0.0.0/8,::1/128,10.0.0.0/8,192.168.0.0/16')))
         except Exception as e:
             logging.error(e)
             sys.exit(2)

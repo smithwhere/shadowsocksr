@@ -95,6 +95,8 @@ DOUBLE_SEND_BEG_IDS = 16
 POST_MTU_MIN = 500
 POST_MTU_MAX = 1400
 SENDING_WINDOW_SIZE = 8192
+MAX_PENDING_SERVER_DATAGRAMS = 1024
+MAX_PENDING_SERVER_BYTES = 4 * 1024 * 1024
 
 STAGE_INIT = 0
 STAGE_RSP_ID = 1
@@ -190,6 +192,7 @@ class UDPRelay(object):
         self._fd_to_handlers = {}
         self._reqid_to_hd = {}
         self._data_to_write_to_server_socket = []
+        self._pending_server_socket_bytes = 0
 
         self._timeout_cache = lru_cache.LRUCache(timeout=self._timeout,
                                          close_callback=self._close_tcp_client)
@@ -618,28 +621,66 @@ class UDPRelay(object):
     def write_to_server_socket(self, data, addr, generation=None):
         if generation is not None and not generation[2]:
             return False
-        uncomplete = False
-        retry = 0
+        # Preserve datagram order. Once one send would block, newer replies
+        # must wait behind it instead of overtaking it on the wire.
+        if self._data_to_write_to_server_socket:
+            return self._queue_server_socket_datagram(data, addr, generation)
         try:
             self._server_socket.sendto(data, addr)
-            data = None
-            while self._data_to_write_to_server_socket:
-                data_buf = self._data_to_write_to_server_socket[0]
-                retry = data_buf[1] + 1
-                del self._data_to_write_to_server_socket[0]
-                data, addr = data_buf[0]
-                self._server_socket.sendto(data, addr)
+            return True
         except (OSError, IOError) as e:
             error_no = eventloop.errno_from_exception(e)
-            uncomplete = True
-            if error_no in (errno.EWOULDBLOCK,):
-                pass
-            else:
+            if error_no not in (errno.EAGAIN, errno.EWOULDBLOCK):
                 shell.print_exception(e)
                 return False
-        #if uncomplete and data is not None and retry < 3:
-        #    self._data_to_write_to_server_socket.append([(data, addr), retry])
-        #'''
+            return self._queue_server_socket_datagram(data, addr, generation)
+
+    def _queue_server_socket_datagram(self, data, addr, generation):
+        size = len(data)
+        if (len(self._data_to_write_to_server_socket) >=
+                MAX_PENDING_SERVER_DATAGRAMS or
+                self._pending_server_socket_bytes + size >
+                MAX_PENDING_SERVER_BYTES):
+            logging.warning('dropping UDP reply because the send queue is full')
+            return False
+        self._data_to_write_to_server_socket.append((data, addr, generation))
+        self._pending_server_socket_bytes += size
+        self._set_server_socket_writable(True)
+        return False
+
+    def _set_server_socket_writable(self, enabled):
+        if self._eventloop is None or self._server_socket is None:
+            return
+        mode = eventloop.POLL_IN | eventloop.POLL_ERR
+        if enabled:
+            mode |= eventloop.POLL_OUT
+        try:
+            self._eventloop.modify(self._server_socket, mode)
+        except (KeyError, OSError, IOError):
+            # The relay can be closing concurrently with a failed send.
+            pass
+
+    def _flush_server_socket(self):
+        while self._data_to_write_to_server_socket:
+            data, addr, generation = self._data_to_write_to_server_socket[0]
+            if generation is not None and not generation[2]:
+                del self._data_to_write_to_server_socket[0]
+                self._pending_server_socket_bytes -= len(data)
+                continue
+            try:
+                self._server_socket.sendto(data, addr)
+            except (OSError, IOError) as e:
+                error_no = eventloop.errno_from_exception(e)
+                if error_no in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    return False
+                shell.print_exception(e)
+                del self._data_to_write_to_server_socket[0]
+                self._pending_server_socket_bytes -= len(data)
+                continue
+            del self._data_to_write_to_server_socket[0]
+            self._pending_server_socket_bytes -= len(data)
+        self._set_server_socket_writable(False)
+        return True
 
     def add_to_loop(self, loop):
         if self._eventloop:
@@ -674,15 +715,21 @@ class UDPRelay(object):
 
     def handle_event(self, sock, fd, event):
         if sock == self._server_socket:
+            handled = False
+            if event & eventloop.POLL_OUT:
+                handled = True
+                self._flush_server_socket()
             if event & eventloop.POLL_ERR:
                 logging.error('UDP server_socket err')
-            try:
-                self._handle_server()
-                return True
-            except Exception as e:
-                shell.print_exception(e)
-                if self._config['verbose']:
-                    traceback.print_exc()
+            if event & eventloop.POLL_IN:
+                try:
+                    self._handle_server()
+                    handled = True
+                except Exception as e:
+                    shell.print_exception(e)
+                    if self._config['verbose']:
+                        traceback.print_exc()
+            return handled
         elif sock and (fd in self._sockets):
             if event & eventloop.POLL_ERR:
                 logging.error('UDP client_socket err')

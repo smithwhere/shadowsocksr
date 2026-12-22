@@ -147,6 +147,34 @@ class RuntimeTestCase(unittest.TestCase):
 
 
 class SocksFramingTest(RuntimeTestCase):
+    def test_fast_open_flushes_payload_buffer_when_dns_resolves(self):
+        handler = self.make_socks_handler()
+        handler._stage = tcprelay.STAGE_DNS
+        handler._config['fast_open'] = True
+        handler._data_to_write_to_remote = [b'initial payload']
+        handler._remote_sock = None
+        handler._remote_sock_fd = None
+        handler._fastopen_connected = False
+        handler._loop = Record(add=lambda *args: None)
+        handler._remote_address = (b'example.test', 443)
+        handler._protocol = PassThroughAdapter()
+        handler._obfs = PassThroughAdapter()
+        handler._encryptor = PassThroughAdapter()
+        remote = ControlledSocket()
+        remote.sendto = lambda data, flags, address: (setattr(remote, 'sent',
+                                                               remote.sent + data)
+                                                      or len(data))
+        def create_remote(address, port):
+            handler._remote_sock = remote
+            return remote
+        handler._create_remote_socket = create_remote
+
+        handler._handle_dns_resolved((b'example.test', b'203.0.113.7'), None)
+
+        self.assertIs(handler._remote_sock, remote)
+        self.assertEqual(remote.sent, b'initial payload')
+        self.assertEqual(handler._data_to_write_to_remote, [])
+
     def test_greeting_waits_for_all_advertised_methods(self):
         handler = self.make_socks_handler()
         for fragment in (b'\x05', b'\x02', b'\x02'):

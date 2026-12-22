@@ -823,13 +823,16 @@ class TCPRelayHandler(object):
                         remote_port = self._remote_address[1]
 
                     if self._is_local and self._config['fast_open']:
-                        # for fastopen:
-                        # wait for more data to arrive and send them in one SYN
                         self._stage = STAGE_CONNECTING
-                        # we don't have to wait for remote since it's not
-                        # created
-                        self._update_stream(STREAM_UP, WAIT_STATUS_READING)
-                        # TODO when there is already data in this packet
+                        # If the SOCKS request already carried payload, send it
+                        # immediately. Waiting for another local read here can
+                        # leave a short-lived connection stalled forever.
+                        if self._data_to_write_to_remote:
+                            self._handle_stage_connecting(b'')
+                        else:
+                            # Otherwise wait for the first payload so it can be
+                            # included in the Fast Open SYN.
+                            self._update_stream(STREAM_UP, WAIT_STATUS_READING)
                     else:
                         # else do connect
                         remote_sock = self._create_remote_socket(remote_addr,
