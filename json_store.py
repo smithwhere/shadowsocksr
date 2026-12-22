@@ -14,6 +14,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 
 
@@ -64,27 +65,37 @@ def read_json(path, create=False):
 
 
 def _atomic_replace(source, destination):
-    if hasattr(os, 'replace'):
-        os.replace(source, destination)
-    elif os.name == 'nt':
-        # os.rename cannot replace an existing file on older Python/Windows.
-        import ctypes
+    attempts = 0
+    while True:
         try:
-            text_type = unicode
-        except NameError:
-            text_type = str
-        encoding = sys.getfilesystemencoding() or 'utf8'
-        if not isinstance(source, text_type):
-            source = source.decode(encoding)
-        if not isinstance(destination, text_type):
-            destination = destination.decode(encoding)
-        move = ctypes.windll.kernel32.MoveFileExW
-        move.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong]
-        move.restype = ctypes.c_int
-        if not move(source, destination, 0x1 | 0x8):
-            raise ctypes.WinError()
-    else:
-        os.rename(source, destination)
+            if hasattr(os, 'replace'):
+                os.replace(source, destination)
+            elif os.name == 'nt':
+                # os.rename cannot replace an existing file on older Python/Windows.
+                import ctypes
+                try:
+                    text_type = unicode
+                except NameError:
+                    text_type = str
+                encoding = sys.getfilesystemencoding() or 'utf8'
+                if not isinstance(source, text_type):
+                    source = source.decode(encoding)
+                if not isinstance(destination, text_type):
+                    destination = destination.decode(encoding)
+                move = ctypes.windll.kernel32.MoveFileExW
+                move.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong]
+                move.restype = ctypes.c_int
+                if not move(source, destination, 0x1 | 0x8):
+                    raise ctypes.WinError()
+            else:
+                os.rename(source, destination)
+            return
+        except OSError as error:
+            if (os.name != 'nt' or error.errno not in
+                    (errno.EACCES, errno.EPERM) or attempts >= 5):
+                raise
+            time.sleep(0.01 * (2 ** attempts))
+            attempts += 1
 
 
 _directory_sync_warning = False

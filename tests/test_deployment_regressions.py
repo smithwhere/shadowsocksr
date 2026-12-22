@@ -44,6 +44,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(shell.remove_comment('{ / "x": 1 }'), '{ / "x": 1 }')
         self.assertEqual(shell.remove_comment('{} /'), '{} /')
 
+    @unittest.skipUnless(os.name == 'posix', 'Unix-only user option')
     def test_json_control_fields_match_cli_and_password_bytes_are_preserved(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'config.json'
@@ -267,6 +268,7 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(prepared['daemon'], 'start')
         self.assertEqual(config['daemon'], b'restart')
 
+    @unittest.skipUnless(os.name == 'posix', 'Unix-only daemon mode')
     def test_stop_does_not_open_listeners(self):
         config = server_config()
         config.update(daemon='stop', **{'pid-file': '/unused.pid', 'log-file': '/unused.log'})

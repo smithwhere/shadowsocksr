@@ -83,6 +83,47 @@ class UDPReadinessTest(unittest.TestCase):
             eventloop.POLL_OUT)
 
 
+class EventLoopRegistrationTest(unittest.TestCase):
+    def test_repeated_mode_is_not_re_registered(self):
+        class Implementation(object):
+            def __init__(self):
+                self.register_calls = []
+                self.modify_calls = []
+                self.unregister_calls = []
+            def register(self, fd, mode):
+                self.register_calls.append((fd, mode))
+            def modify(self, fd, mode):
+                self.modify_calls.append((fd, mode))
+            def unregister(self, fd):
+                self.unregister_calls.append(fd)
+            def close(self):
+                pass
+
+        class Socket(object):
+            def fileno(self):
+                return 42
+
+        implementation = Implementation()
+        loop = eventloop.EventLoop.__new__(eventloop.EventLoop)
+        loop._impl = implementation
+        loop._fdmap = {}
+        loop._fdmodes = {}
+        sock = Socket()
+        loop.add(sock, eventloop.POLL_IN, self)
+        loop.modify(sock, eventloop.POLL_IN)
+        loop.modify(sock, eventloop.POLL_OUT)
+        self.assertEqual(implementation.register_calls, [(42, eventloop.POLL_IN)])
+        self.assertEqual(implementation.modify_calls, [(42, eventloop.POLL_OUT)])
+
+    def test_select_modify_updates_only_requested_memberships(self):
+        loop = eventloop.SelectLoop()
+        loop.register(7, eventloop.POLL_IN | eventloop.POLL_ERR)
+        loop.modify(7, eventloop.POLL_IN | eventloop.POLL_OUT)
+        self.assertEqual(loop._r_list, {7})
+        self.assertEqual(loop._w_list, {7})
+        self.assertEqual(loop._x_list, set())
+
+
 class TCPReadSizeTest(unittest.TestCase):
     def make_handler(self, local=False, active=True, **options):
         config = relay_config()
