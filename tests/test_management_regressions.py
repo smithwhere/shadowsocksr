@@ -370,6 +370,23 @@ class JsonRegressionTest(ManagementTestCase):
             self.assertEqual(stream.read(), before)
         self.assertEqual(sorted(os.listdir(self.tempdir)), ['mudb.json', 'mudb.json.lock'])
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows-only replacement retry')
+    def test_windows_access_denied_replace_is_retried(self):
+        original = json_store.os.replace
+        calls = [0]
+
+        def flaky_replace(source, destination):
+            calls[0] += 1
+            if calls[0] < 3:
+                raise OSError(errno.EACCES, 'simulated Windows sharing violation')
+            return original(source, destination)
+
+        self.patch(json_store.os, 'replace', flaky_replace)
+        with json_store.transaction(self.path) as rows:
+            rows[0]['u'] = 128
+        self.assertEqual(calls[0], 3)
+        self.assertEqual(json_store.read_json(self.path)[0]['u'], 128)
+
     def test_serialization_failure_preserves_file(self):
         loader = mujson_mgr.MuJsonLoader()
         loader.load(self.path)

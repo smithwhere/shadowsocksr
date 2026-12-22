@@ -71,6 +71,7 @@ import random
 import binascii
 import traceback
 import threading
+from collections import deque
 
 from shadowsocks import encrypt, obfs, eventloop, lru_cache, common, shell
 from shadowsocks.common import pre_parse_header, parse_header, pack_addr
@@ -191,8 +192,9 @@ class UDPRelay(object):
         self._sockets = set()
         self._fd_to_handlers = {}
         self._reqid_to_hd = {}
-        self._data_to_write_to_server_socket = []
+        self._data_to_write_to_server_socket = deque()
         self._pending_server_socket_bytes = 0
+        self._server_socket_writable = False
 
         self._timeout_cache = lru_cache.LRUCache(timeout=self._timeout,
                                          close_callback=self._close_tcp_client)
@@ -643,19 +645,24 @@ class UDPRelay(object):
                 MAX_PENDING_SERVER_BYTES):
             logging.warning('dropping UDP reply because the send queue is full')
             return False
+        was_empty = not self._data_to_write_to_server_socket
         self._data_to_write_to_server_socket.append((data, addr, generation))
         self._pending_server_socket_bytes += size
-        self._set_server_socket_writable(True)
+        if was_empty:
+            self._set_server_socket_writable(True)
         return False
 
     def _set_server_socket_writable(self, enabled):
         if self._eventloop is None or self._server_socket is None:
+            return
+        if enabled == getattr(self, '_server_socket_writable', False):
             return
         mode = eventloop.POLL_IN | eventloop.POLL_ERR
         if enabled:
             mode |= eventloop.POLL_OUT
         try:
             self._eventloop.modify(self._server_socket, mode)
+            self._server_socket_writable = enabled
         except (KeyError, OSError, IOError):
             # The relay can be closing concurrently with a failed send.
             pass
@@ -664,7 +671,7 @@ class UDPRelay(object):
         while self._data_to_write_to_server_socket:
             data, addr, generation = self._data_to_write_to_server_socket[0]
             if generation is not None and not generation[2]:
-                del self._data_to_write_to_server_socket[0]
+                self._data_to_write_to_server_socket.popleft()
                 self._pending_server_socket_bytes -= len(data)
                 continue
             try:
@@ -674,10 +681,10 @@ class UDPRelay(object):
                 if error_no in (errno.EAGAIN, errno.EWOULDBLOCK):
                     return False
                 shell.print_exception(e)
-                del self._data_to_write_to_server_socket[0]
+                self._data_to_write_to_server_socket.popleft()
                 self._pending_server_socket_bytes -= len(data)
                 continue
-            del self._data_to_write_to_server_socket[0]
+            self._data_to_write_to_server_socket.popleft()
             self._pending_server_socket_bytes -= len(data)
         self._set_server_socket_writable(False)
         return True
@@ -690,8 +697,11 @@ class UDPRelay(object):
         self._eventloop = loop
 
         server_socket = self._server_socket
-        self._eventloop.add(server_socket,
-                            eventloop.POLL_IN | eventloop.POLL_ERR, self)
+        mode = eventloop.POLL_IN | eventloop.POLL_ERR
+        if self._data_to_write_to_server_socket:
+            mode |= eventloop.POLL_OUT
+            self._server_socket_writable = True
+        self._eventloop.add(server_socket, mode, self)
         loop.add_periodic(self.handle_periodic)
 
     def remove_handler(self, client):
