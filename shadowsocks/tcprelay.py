@@ -243,6 +243,10 @@ class TCPRelayHandler(object):
 
         local_sock.setblocking(False)
         local_sock.setsockopt(socket.SOL_TCP, socket.TCP_NODELAY, 1)
+        try:
+            local_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
+        except (OSError, IOError):
+            pass
         self._local_sock_fd = local_sock.fileno()
         fd_to_handlers[self._local_sock_fd] = self
         loop.add(local_sock, eventloop.POLL_IN | eventloop.POLL_ERR, self._server)
@@ -797,6 +801,10 @@ class TCPRelayHandler(object):
                 self._socket_bind_addr(remote_sock_v6, af)
         else:
             remote_sock.setsockopt(socket.SOL_TCP, socket.TCP_NODELAY, 1)
+            try:
+                remote_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
+            except (OSError, IOError):
+                pass
             if not self._is_local:
                 self._socket_bind_addr(remote_sock, af)
         return remote_sock
