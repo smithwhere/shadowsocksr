@@ -135,18 +135,8 @@ class SelectLoop(object):
             self._x_list.remove(fd)
 
     def modify(self, fd, mode):
-        if mode & POLL_IN:
-            self._r_list.add(fd)
-        else:
-            self._r_list.discard(fd)
-        if mode & POLL_OUT:
-            self._w_list.add(fd)
-        else:
-            self._w_list.discard(fd)
-        if mode & POLL_ERR:
-            self._x_list.add(fd)
-        else:
-            self._x_list.discard(fd)
+        self.unregister(fd)
+        self.register(fd, mode)
 
     def close(self):
         pass
@@ -167,9 +157,6 @@ class EventLoop(object):
             raise Exception('can not find any available functions in select '
                             'package')
         self._fdmap = {}  # (f, handler)
-        # Cache registration modes so repeated state notifications do not
-        # issue an unnecessary unregister/register pair to the kernel.
-        self._fdmodes = {}
         self._last_time = time.time()
         self._periodic_callbacks = []
         self._stopping = False
@@ -183,18 +170,15 @@ class EventLoop(object):
         fd = f.fileno()
         self._fdmap[fd] = (f, handler)
         self._impl.register(fd, mode)
-        self._fdmodes[fd] = mode
 
     def remove(self, f):
         fd = f.fileno()
         del self._fdmap[fd]
         self._impl.unregister(fd)
-        self._fdmodes.pop(fd, None)
 
     def removefd(self, fd):
         del self._fdmap[fd]
         self._impl.unregister(fd)
-        self._fdmodes.pop(fd, None)
 
     def add_periodic(self, callback):
         self._periodic_callbacks.append(callback)
@@ -204,10 +188,7 @@ class EventLoop(object):
 
     def modify(self, f, mode):
         fd = f.fileno()
-        if self._fdmodes.get(fd) == mode:
-            return
         self._impl.modify(fd, mode)
-        self._fdmodes[fd] = mode
 
     def stop(self):
         self._stopping = True

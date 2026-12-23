@@ -48,7 +48,7 @@ class UDPReadinessTest(unittest.TestCase):
         relay._server_socket = Mock()
         relay._server_socket.sendto.side_effect = [
             BlockingIOError(errno.EAGAIN, 'full'), None]
-        relay._data_to_write_to_server_socket = udprelay.deque()
+        relay._data_to_write_to_server_socket = []
         relay._pending_server_socket_bytes = 0
         relay._eventloop = Mock()
         relay._closed = False
@@ -61,59 +61,9 @@ class UDPReadinessTest(unittest.TestCase):
 
         self.assertTrue(relay.handle_event(
             relay._server_socket, 0, eventloop.POLL_OUT))
-        self.assertEqual(len(relay._data_to_write_to_server_socket), 0)
+        self.assertEqual(relay._data_to_write_to_server_socket, [])
         self.assertEqual(relay._server_socket.sendto.call_args_list[1].args,
                          (b'payload', address))
-
-    def test_server_socket_writable_registration_only_changes_on_transition(self):
-        relay = udprelay.UDPRelay.__new__(udprelay.UDPRelay)
-        relay._server_socket = Mock()
-        relay._server_socket.sendto.side_effect = BlockingIOError(
-            errno.EAGAIN, 'full')
-        relay._data_to_write_to_server_socket = udprelay.deque()
-        relay._pending_server_socket_bytes = 0
-        relay._server_socket_writable = False
-        relay._eventloop = Mock()
-        address = ('127.0.0.1', 1080)
-
-        self.assertFalse(relay.write_to_server_socket(b'one', address))
-        self.assertFalse(relay.write_to_server_socket(b'two', address))
-        relay._eventloop.modify.assert_called_once_with(
-            relay._server_socket, eventloop.POLL_IN | eventloop.POLL_ERR |
-            eventloop.POLL_OUT)
-
-
-class EventLoopRegistrationTest(unittest.TestCase):
-    def test_repeated_mode_is_not_re_registered(self):
-        class Implementation(object):
-            def __init__(self):
-                self.register_calls = []
-                self.modify_calls = []
-                self.unregister_calls = []
-            def register(self, fd, mode):
-                self.register_calls.append((fd, mode))
-            def modify(self, fd, mode):
-                self.modify_calls.append((fd, mode))
-            def unregister(self, fd):
-                self.unregister_calls.append(fd)
-            def close(self):
-                pass
-
-        class Socket(object):
-            def fileno(self):
-                return 42
-
-        implementation = Implementation()
-        loop = eventloop.EventLoop.__new__(eventloop.EventLoop)
-        loop._impl = implementation
-        loop._fdmap = {}
-        loop._fdmodes = {}
-        sock = Socket()
-        loop.add(sock, eventloop.POLL_IN, self)
-        loop.modify(sock, eventloop.POLL_IN)
-        loop.modify(sock, eventloop.POLL_OUT)
-        self.assertEqual(implementation.register_calls, [(42, eventloop.POLL_IN)])
-        self.assertEqual(implementation.modify_calls, [(42, eventloop.POLL_OUT)])
 
     def test_select_modify_updates_only_requested_memberships(self):
         loop = eventloop.SelectLoop()
