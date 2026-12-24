@@ -5,6 +5,7 @@ shadowsocks (3.4.0-1) UNRELEASED; urgency=medium
   * Run isolated regression tests instead of historical host setup scripts.
     Declare procps for the temporary process-helper tests.
   * Record the Apache, Expat and LGPL notices present in the source tree.
+  * Use libssl-dev for builds and accept libssl1.1 or libssl3 runtime packages.
 
  -- ShadowsocksR contributors <noreply@github.com>  Mon, 21 Dec 2026 00:00:00 +0000
 

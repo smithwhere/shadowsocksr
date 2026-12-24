@@ -183,6 +183,18 @@ build dependencies installed, run:
 dpkg-buildpackage -us -uc -b
 ```
 
+The package build uses the portable `libssl-dev` development dependency. The
+runtime package accepts `libssl1.1` on older Debian and Ubuntu releases and
+`libssl3t64` or `libssl3` on newer releases. This OpenSSL package fallback does
+not make the Debian 10, Debian 11 or Ubuntu 20.04 build toolchain equivalent to
+the Debian 12+ toolchain. In particular, `debhelper-compat (= 13)` and
+`dh-sequence-python3` must also be available on the selected build host.
+
+OpenSSL 3 may disable legacy ciphers unless its legacy provider is enabled.
+Validate the selected cipher on the target release. AES-based methods are the
+recommended first smoke test. Salsa20 and ChaCha20 methods additionally need
+the optional `libsodium23` runtime package.
+
 The Debian test target runs the isolated regression suites. It does not run the
 historical host-modifying scripts. Database/panel integration requires its
 separate dependencies and configuration.

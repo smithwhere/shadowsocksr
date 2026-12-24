@@ -3,7 +3,7 @@ Section: python
 Priority: optional
 Maintainer: Shell.Xu <shell909090@gmail.com>
 Build-Depends: debhelper-compat (= 13), dh-sequence-python3, python3-all,
- python3-setuptools, procps, libssl3t64 | libssl3
+ python3-setuptools, procps, libssl-dev
 Standards-Version: 4.7.2
 Rules-Requires-Root: no
 Homepage: https://github.com/smithwhere/shadowsocksr
@@ -13,7 +13,7 @@ Vcs-Browser: https://github.com/smithwhere/shadowsocksr
 Package: shadowsocks
 Architecture: all
 Pre-Depends: ${misc:Pre-Depends}
-Depends: ${misc:Depends}, ${python3:Depends}, libssl3t64 | libssl3,
+Depends: ${misc:Depends}, ${python3:Depends}, libssl1.1 | libssl3t64 | libssl3,
  lsb-base (>= 3.0-6)
 Recommends: libsodium23
 Description: ShadowsocksR client and server

@@ -114,6 +114,18 @@ def server_config():
                 udp_cache=64, fast_open=False)
 
 
+class DebianPackagingTests(unittest.TestCase):
+    def test_openssl_dependencies_cover_legacy_and_current_debian_releases(self):
+        control = (ROOT / 'debian' / 'control').read_text(encoding='utf-8')
+        source_stanza, package_stanza = control.split('\nPackage: shadowsocks', 1)
+        build_depends = source_stanza.split('Build-Depends:', 1)[1].split(
+            'Standards-Version:', 1)[0]
+        package_depends = package_stanza.split('Recommends:', 1)[0]
+        self.assertIn('libssl-dev', build_depends)
+        self.assertRegex(package_depends, r'libssl1\.1\s*\|')
+        self.assertIn('libssl3t64 | libssl3', package_depends)
+
+
 class StartupTests(unittest.TestCase):
     def run_mocked(self, module, config, tcp_factory, udp_factory):
         stack = contextlib.ExitStack()
